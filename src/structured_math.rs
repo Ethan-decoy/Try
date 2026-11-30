@@ -36,8 +36,8 @@ impl Session {
                 .import_latex(&latex)
                 .map_err(|e| e.to_string())?,
             Seed::Typing(text) if !text.is_empty() => {
-                if clipboard::expression_latex(&text).is_some() {
-                    insert_text(&mut controller, &text);
+                if let Some(latex) = clipboard::expression_latex(&text) {
+                    controller.error = controller.editor.paste_latex(&latex).err();
                 } else {
                     // Reproduce the native prefix as typing so the command's
                     // literal form and earlier characters remain undoable.
@@ -116,7 +116,7 @@ fn insert_text(controller: &mut MathInputController, text: &str) {
     // Single keystrokes and unfinished structures still use the editor's live
     // structural shortcuts. Paste records one undoable edit at the selection.
     if let Some(latex) = clipboard::expression_latex(text) {
-        controller.error = controller.editor.paste(&latex).err();
+        controller.error = controller.editor.paste_latex(&latex).err();
     } else {
         controller.insert(text);
     }
@@ -435,30 +435,44 @@ mod tests {
                 );
                 assert!(session.borrow().error().is_empty());
             }
+            let start_log = || {
+                *session.borrow_mut() = Session::new(Seed::Typing(String::new())).unwrap();
+                refresh(&window, &session.borrow());
+                window.invoke_focus_answer();
+                paint(&adapter);
+                if expanded {
+                    click(
+                        &window,
+                        &adapter,
+                        ui.get_keypad_left() + ui.get_keypad_width() * 3.5 / 4.0,
+                        ui.get_keypad_top() + 18.0,
+                    );
+                } else {
+                    type_text("log");
+                }
+            };
+            start_log();
+            key(&window, &adapter, Key::Backspace);
+            assert_eq!(session.borrow().latex_source(), r"\log");
+            key(&window, &adapter, Key::Backspace);
+            assert!(!ui.get_formula().has_content);
+
+            ui.invoke_keypad("key:undo".into(), false);
+            ui.invoke_keypad("key:undo".into(), false);
+            type_text("2");
+            key(&window, &adapter, Key::Tab);
+            type_text("x");
+            assert!(ui.invoke_key(Key::Home.into(), true, false, false));
+            assert!(ui.invoke_key(Key::RightArrow.into(), false, true, false));
+            key(&window, &adapter, Key::Delete);
+            assert_eq!(session.borrow().complete().unwrap(), r"\left(x\right)");
+
             for (base, expected) in [
                 ("b", r"\log_{b}\left(x\right)"),
                 ("b^2", r"\log_{b}^{2}\left(x\right)"),
             ] {
                 for navigation in [Key::RightArrow, Key::Tab] {
-                    *session.borrow_mut() = Session::with_clipboard(
-                        Seed::Typing(String::new()),
-                        TestClipboard(Rc::default()),
-                    )
-                    .unwrap();
-                    if expanded {
-                        refresh(&window, &session.borrow());
-                        paint(&adapter);
-                        click(
-                            &window,
-                            &adapter,
-                            ui.get_keypad_left() + ui.get_keypad_width() * 3.5 / 4.0,
-                            ui.get_keypad_top() + 18.0,
-                        );
-                    } else {
-                        session.borrow_mut().keypad("catalog:log-base", false);
-                    }
-                    refresh(&window, &session.borrow());
-                    window.invoke_focus_answer();
+                    start_log();
                     type_text(base);
                     let base_cursor = session.borrow().controller.editor.cursor();
                     key(&window, &adapter, navigation);
@@ -924,6 +938,29 @@ mod tests {
                 session.controller.editor.cursor().offset,
                 if end { 2 } else { 0 }
             );
+        }
+    }
+
+    #[test]
+    fn copied_latex_preserves_literal_letters_and_inline_slashes() {
+        for latex in ["pi", "a/b"] {
+            let clipboard = Rc::new(RefCell::new(String::new()));
+            let mut source = Session::with_clipboard(
+                Seed::Latex(latex.into()),
+                TestClipboard(clipboard.clone()),
+            )
+            .unwrap();
+            assert!(source.key("c", true, false, false));
+            let mut target = Session::with_clipboard(
+                Seed::Typing(String::new()),
+                TestClipboard(clipboard.clone()),
+            )
+            .unwrap();
+            assert!(target.key("v", true, false, false));
+            assert_eq!(target.complete().unwrap(), latex);
+            assert!(target.key("z", true, false, false));
+            target.insert(&clipboard.borrow());
+            assert_eq!(target.complete().unwrap(), latex);
         }
     }
 

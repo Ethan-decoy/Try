@@ -403,7 +403,7 @@
   "判断题需要一个明确的陈述。": "True or false needs a clear statement.",
   "检查更新": "Check for updates",
   "自动检查更新": "Check for updates automatically",
-  "每天最多自动检查一次": "Check automatically at most once a day",
+  "每天检查，断网后自动补查一次": "Checks daily and retries once after a network error",
   "正在检查…": "Checking…",
   "已是最新": "Up to date",
   "尚无公开版本": "No public releases yet",

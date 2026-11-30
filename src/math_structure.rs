@@ -45,7 +45,7 @@ pub(crate) fn key(latex: &str) -> Option<Value> {
 
 pub(crate) fn editor_draft(editor: &Editor) -> Option<Value> {
     let draft: Value = serde_json::from_str(&editor.draft().ok()?).ok()?;
-    if draft.get("version")?.as_u64()? != 1 {
+    if !matches!(draft.get("version")?.as_u64()?, 1 | 2) {
         return None;
     }
     Some(draft)

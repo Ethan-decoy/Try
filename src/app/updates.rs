@@ -4,15 +4,21 @@ use super::*;
 impl App {
     pub(super) fn arm_automatic_update_check(self: &Rc<Self>, startup: bool) {
         self.automatic_update_timer.stop();
-        if !self.library.borrow().settings.auto_check_updates {
+        if !self.library.borrow().settings.auto_check_updates
+            || matches!(
+                *self.update_transfer.lock().unwrap(),
+                UpdateTransfer::Running { .. } | UpdateTransfer::Ready(_)
+            )
+        {
             return;
         }
-        let delay = self
-            .update_check
-            .lock()
-            .unwrap()
-            .schedule
-            .delay(chrono::Utc::now().timestamp());
+        let delay = {
+            let mut check = self.update_check.lock().unwrap();
+            if matches!(check.status, UpdateStatus::Checking) {
+                return;
+            }
+            check.schedule.delay(chrono::Utc::now().timestamp())
+        };
         let minimum = if startup {
             update_schedule::STARTUP_DELAY
         } else {
@@ -67,30 +73,41 @@ impl App {
                 UpdateTransfer::Idle => {}
             }
         }
-        {
+        let attempt = {
             let mut check = self.update_check.lock().unwrap();
             if matches!(check.status, UpdateStatus::Checking) {
                 return;
             }
-            if let Err(error) = check
+            let attempt = match check
                 .schedule
-                .record_attempt(chrono::Utc::now().timestamp())
+                .record_attempt(chrono::Utc::now().timestamp(), automatic)
             {
-                log::warn!(target: "try::updates", "event=cache_attempt_save_failed reason={error}");
-                if automatic {
-                    drop(check);
-                    self.arm_automatic_update_check(false);
-                    return;
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    log::warn!(target: "try::updates", "event=cache_attempt_save_failed reason={error}");
+                    if automatic {
+                        drop(check);
+                        self.arm_automatic_update_check(false);
+                        return;
+                    }
+                    CheckAttempt::Manual
                 }
-            }
+            };
             check.status = UpdateStatus::Checking;
-        }
+            attempt
+        };
+        self.automatic_update_timer.stop();
         self.refresh_update_status();
         let state = self.update_check.clone();
+        let tray = self.tray.as_weak();
         let worker = std::thread::Builder::new()
             .name("try_update_check".into())
             .spawn(move || {
-                let origin = if automatic { "automatic" } else { "manual" };
+                let origin = match attempt {
+                    CheckAttempt::Daily => "automatic",
+                    CheckAttempt::Retry => "automatic_retry",
+                    CheckAttempt::Manual => "manual",
+                };
                 log::info!(target: "try::updates", "event=check_started origin={origin}");
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
                     .unwrap_or(Err(CheckError::Network));
@@ -98,33 +115,19 @@ impl App {
                     Ok(outcome) => log::info!(target: "try::updates", "event=check_finished origin={origin} outcome={outcome:?}"),
                     Err(error) => log::warn!(target: "try::updates", "event=check_failed origin={origin} reason={error}"),
                 }
-                let observer = {
-                    let mut check = state.lock().unwrap();
-                    if let Ok(outcome) = &result
-                        && let Err(error) = check.schedule.record_result(outcome)
-                    {
-                        log::warn!(target: "try::updates", "event=cache_result_save_failed reason={error}");
-                    }
-                    check.finish(result, automatic);
-                    check.observer.clone()
-                };
-                if let Some(observer) = observer {
-                    // This holds no UI component alive. A recreated main window reads the
-                    // retained result on creation, even if this observer was just dropped.
-                    let _ = observer.upgrade_in_event_loop(|window| {
-                        window.invoke_update_check_finished();
-                    });
-                }
+                state.lock().unwrap().finish(result, attempt);
+                // The tray survives closing the main window, including at login.
+                let _ = tray.upgrade_in_event_loop(|tray| tray.invoke_update_check_finished());
             });
         if let Err(error) = worker {
             log::warn!(target: "try::updates", "event=worker_start_failed reason={error}");
             self.update_check
                 .lock()
                 .unwrap()
-                .finish(Err(CheckError::Network), automatic);
+                .finish(Err(CheckError::Network), attempt);
             self.refresh_update_status();
+            self.arm_automatic_update_check(false);
         }
-        self.arm_automatic_update_check(false);
     }
 
     pub(super) fn refresh_update_status(&self) {
@@ -251,7 +254,7 @@ impl App {
                 let mut check = state.lock().unwrap();
                 if let Err(error) = check
                     .schedule
-                    .record_attempt(chrono::Utc::now().timestamp())
+                    .record_attempt(chrono::Utc::now().timestamp(), false)
                 {
                     log::warn!(target: "try::updates", "event=cache_attempt_save_failed reason={error}");
                 }
@@ -268,13 +271,7 @@ impl App {
                 }
             })?;
             log::info!(target: "try::updates", "event=check_finished origin=download outcome={outcome:?}");
-            {
-                let mut check = state.lock().unwrap();
-                if let Err(error) = check.schedule.record_result(&outcome) {
-                    log::warn!(target: "try::updates", "event=cache_result_save_failed reason={error}");
-                }
-                check.finish(Ok(outcome.clone()), false);
-            }
+            state.lock().unwrap().finish(Ok(outcome.clone()), CheckAttempt::Manual);
             if cancel.load(Ordering::Relaxed) {
                 return Err(tr!("已取消更新下载。").into());
             }

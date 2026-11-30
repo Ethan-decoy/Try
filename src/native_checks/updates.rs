@@ -145,12 +145,13 @@ fn automatic_update_phase(checks: Rc<AutomaticUpdateChecks>, phase: u8) {
                     main.invoke_set_auto_check_updates(true);
                     assert!(app.store.load().unwrap().settings.auto_check_updates);
                     assert!(app.automatic_update_timer.running());
+                    app.close_main();
                     // Advance only the isolated budget to exercise a failed next-day check.
                     app.update_check
                         .lock()
                         .unwrap()
                         .schedule
-                        .record_attempt(chrono::Utc::now().timestamp() - 86400)
+                        .record_attempt(chrono::Utc::now().timestamp() - 86400, false)
                         .unwrap();
                     app.begin_automatic_update_check(|| {
                         AUTOMATIC_UPDATE_FETCHES.fetch_add(1, Ordering::SeqCst);
@@ -159,6 +160,17 @@ fn automatic_update_phase(checks: Rc<AutomaticUpdateChecks>, phase: u8) {
                 }
                 5 => {
                     assert_eq!(AUTOMATIC_UPDATE_FETCHES.load(Ordering::SeqCst), 3);
+                    assert!(app.main_window.borrow().is_none());
+                    assert!(app.practice.borrow().is_none());
+                    assert!(app.automatic_update_timer.running());
+                    assert!(
+                        (3590..=3600).contains(&app.automatic_update_timer.interval().as_secs())
+                    );
+                    assert!(matches!(
+                        *app.update_transfer.lock().unwrap(),
+                        UpdateTransfer::Idle
+                    ));
+                    app.show_settings(false).unwrap();
                     let main = main_window(app);
                     assert_eq!(
                         main.get_update_status(),
@@ -730,10 +742,9 @@ fn set_cached_download_hint(app: &App) {
         let mut check = app.update_check.lock().unwrap();
         check
             .schedule
-            .record_attempt(chrono::Utc::now().timestamp())
+            .record_attempt(chrono::Utc::now().timestamp(), false)
             .unwrap();
-        check.schedule.record_result(&cached).unwrap();
-        check.finish(Ok(cached), false);
+        check.finish(Ok(cached), CheckAttempt::Manual);
     }
     app.refresh_update_status();
 }

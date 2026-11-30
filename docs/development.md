@@ -74,15 +74,15 @@ Windows 在提醒到期时调用 [SHQueryUserNotificationState](https://learn.mi
 
 `Store` 负责将含图包组装为单个 JSON 或从中安装资源，`media` 传输字段不进入 `state.json`。导入、编辑失败保留原题库；清理只处理已识别且未被库、当前草稿或待确认导入引用的自有文件。修改图片或文字仍按原规则改变学习指纹。若明确只删除同一图片的冗余提示并希望保留记忆，须基于修改前后的完整题目核对每种题型的旧指纹，再显式迁移匹配的进度、作答记录与呈现标记；不复用不匹配的旧指纹，不仅复制原记录文件，也不全局忽略题面。格式与配额见 [知识包格式](knowledge_pack_format.md#题面图片与可携带资源)。Windows 可用 `./scripts/build_windows.ps1 -Action test -NativeChecks -NativeTest native_picture_questions` 验证隔离题库中的编辑、取消、保存、纯图与含文字布局、放大与资源清理；生成的截图留在 `local_artifacts/`。
 
-正式更新通道使用固定仓库的 GitHub Release API，过滤草稿和预发布版。遇到 API 限流时读取同一仓库的 `releases/latest` 跳转，核对仓库、标签和版本。备用检查也失败时，关于页保留限流提示。自动检查默认开启，启动后延迟至少 30 秒，每 24 小时最多一次。手动检查可覆盖预算，同时只运行一个检查任务。缓存受大小限制，结果显示在关于页。
+后台、手动和下载前的检查共用 GitHub REST 端点 `/repos/Ethan-decoy/Try/releases/latest`。只接受已发布的正式版，按 SemVer 优先级与本机版本比较。API 限流时，读取同一仓库 `/releases/latest` 的网页跳转并校验标签。自动检查默认开启，启动后至少等待 30 秒，每 24 小时检查一次。日常检查遇到网络或服务端临时故障，一小时后补查一次，再恢复每日间隔。检查计划和最近一次成功结果保存在数据目录的 `update_check_state.json`，关闭主窗口或重启程序后仍可接续。手动检查可随时发起，同一时间只运行一个检查任务。
 
-`update_check::tests::stable_rate_limit_uses_only_this_repositorys_latest_release` 用模拟响应覆盖正式通道的限流分支。可显式联网运行 `update_check::tests::live_release_check` 检查正式通道的当前结果。`update_check::tests::live_rate_limited_api_fallback` 覆盖旧预发布通道的 Atom 订阅和公开校验附件。
+`update_check::tests::stable_rate_limit_uses_only_this_repositorys_latest_release` 用模拟响应覆盖正式通道的限流分支。可显式联网运行 `update_check::tests::live_release_check` 和 `update_check::tests::live_rate_limited_api_fallback`，分别验证 GitHub Latest API 和限流后的网页跳转。
 
 Windows 窗口激活直接调用 [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)，避免 Winit 0.30 的 `focus_window()` 为取得前台权限而模拟 Alt 按下／释放，误触其他软件的全局快捷键。系统拒绝激活时仅请求窗口注意提示，保留系统焦点限制；自动提醒的聚焦开关与非聚焦输入保护继续生效。
 
 ## 应用内更新
 
-`updater` 按固定仓库、版本标签及平台文件名下载校验文件和程序，不使用令牌。`update_transport` 共用系统 HTTPS／代理路径，流式下载上限 128 MiB，只跟随白名单 GitHub HTTPS 主机的重定向；元数据和 XML 继续保持独立上限。下载在后台执行，进度计时器仅在传输期间运行，取消、失败或正常退出会释放未交接的暂存目录。
+`updater` 按固定仓库、版本标签及平台文件名下载校验文件和程序，不使用令牌。`update_transport` 共用系统 HTTPS／代理路径，只跟随白名单 GitHub HTTPS 主机的重定向。版本查询响应上限为 1 MiB，程序流式下载上限为 128 MiB。下载在后台执行，进度计时器仅在传输期间运行，取消、失败或正常退出会释放未交接的暂存目录。
 
 `update_install` 用当前程序的临时副本执行一次性交接，Windows 等待原进程退出，Unix 在原数据锁与窗口释放后接收交接。Windows 替换 exe，macOS 校验并替换完整 app，Linux 使用原始 AppImage 路径并管理其子进程组。暂存目录位于安装位置旁边以支持同文件系统重命名。内部 job 限定目录、来源摘要、平台、随机凭据和配置备份名单；重启显式传入原数据目录，并保留原启动路径的形式。
 

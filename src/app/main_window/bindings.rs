@@ -69,12 +69,6 @@ fn connect_about_updates(app: &Rc<App>, window: &MainWindow) {
         }
     });
     let weak = Rc::downgrade(app);
-    window.on_update_check_finished(move || {
-        if let Some(app) = weak.upgrade() {
-            app.refresh_update_status();
-        }
-    });
-    let weak = Rc::downgrade(app);
     window.on_open_update_download(move || {
         if let Some(app) = weak.upgrade() {
             app.open_update_download();

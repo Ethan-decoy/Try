@@ -86,6 +86,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_log_argument_preserves_native_text_in_the_preview() {
+        let mut editor = slint_math_input::Editor::new();
+        editor.import_latex(r"\text{底数}").unwrap();
+        editor.insert_catalog("log-base").unwrap();
+        let rendered = structured::render(editor, 18, 1.0, (30, 30, 30)).unwrap();
+        assert!(rendered.texts.iter().any(|span| span.text == "底数"));
+    }
+
+    #[test]
     fn boxed_native_text_keeps_its_line_box_inside_the_decoration() {
         for scale in [1.0, 1.5, 2.0] {
             let rendered = render(r"\boxed{\text{（中文说明）}}", 18, scale, (30, 30, 30)).unwrap();

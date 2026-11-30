@@ -369,7 +369,7 @@ export component SettingsPage inherits Rectangle {
                 Rectangle {
                     visible: root.section == 2; height: self.visible ? 72px : 0px;
                     automatic-update-check := SettingsCheck { x: 14px; y: 6px; width: parent.width - 28px; text: @tr("自动检查更新"); checkbox-right: true; checked: root.auto-check-updates; toggled(enabled) => { root.set-auto-check-updates(enabled); } }
-                    Text { x: 14px; y: 46px; width: parent.width - 28px; text: @tr("每天最多自动检查一次"); color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    Text { x: 14px; y: 46px; width: parent.width - 28px; text: @tr("每天检查，断网后自动补查一次"); color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                 }
                 Rectangle {
                     visible: root.section == 2; height: self.visible ? (root.autostart-error == "" ? 72px : 104px) : 0px;

@@ -1,6 +1,6 @@
 [package]
 name = "try"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 rust-version = "1.92"
 publish = false
@@ -21,7 +21,7 @@ required-features = ["native_checks", "distribution"]
 resolver = "3"
 
 [workspace.dependencies]
-slint-math-input = { git = "https://github.com/Ethan-decoy/slint_math_input.git", rev = "7a55427c204582eeb65c214edd8b35198edbb006", default-features = false }
+slint-math-input = { git = "https://github.com/Ethan-decoy/slint_math_input.git", rev = "89087716caebcf25c6f19e7d50d8ae8472fe329e", default-features = false }
 
 [dependencies]
 slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "system-tray", "compat-1-18", "unstable-winit-030"] }
@@ -44,7 +44,6 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal", "pollster"] }
 latex-rust = { version = "=2.1.0", default-features = false }
 resvg = { version = "=0.48.1", default-features = false }
-roxmltree = "=0.21.1"
 zip = { version = "=9.0.3", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

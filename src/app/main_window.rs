@@ -58,11 +58,9 @@ impl App {
         bindings::connect(self, &window);
 
         self.main_window.replace(Some(window.clone_strong()));
-        self.update_check.lock().unwrap().observer = Some(window.as_weak());
         self.refresh();
         if let Err(error) = window.show() {
             self.main_window.borrow_mut().take();
-            self.update_check.lock().unwrap().observer = None;
             self.arm_reminder();
             return Err(error.to_string());
         }
@@ -170,7 +168,6 @@ impl App {
         self.math_fields.borrow_mut().clear();
         self.math_paths.borrow_mut().clear();
         self.math_pending.set(false);
-        self.update_check.lock().unwrap().observer = None;
         let window = self.main_window.borrow_mut().take();
         if let Some(window) = window {
             self.main_tab.set(window.get_current_tab());

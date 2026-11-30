@@ -28,7 +28,7 @@ use r#try::storage::Store;
 use r#try::text_history::History as InputHistory;
 use r#try::tr;
 use r#try::update_check::{self, CheckError, CheckOutcome};
-use r#try::update_schedule::{self, UpdateSchedule};
+use r#try::update_schedule::{self, CheckAttempt, UpdateSchedule};
 use r#try::updater::{self, PreparedUpdate};
 use r#try::window_position::PopupCorner;
 
@@ -120,7 +120,6 @@ enum UpdateStatus {
 struct UpdateCheck {
     status: UpdateStatus,
     schedule: UpdateSchedule,
-    observer: Option<slint::Weak<MainWindow>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,9 +145,12 @@ enum UpdateTransfer {
 }
 
 impl UpdateCheck {
-    fn finish(&mut self, result: Result<CheckOutcome, CheckError>, automatic: bool) {
+    fn finish(&mut self, result: Result<CheckOutcome, CheckError>, attempt: CheckAttempt) {
+        if let Err(error) = self.schedule.record_result(attempt, &result) {
+            log::warn!(target: "try::updates", "event=cache_result_save_failed reason={error}");
+        }
         // A transient background failure must not discard an already discovered release.
-        self.status = if automatic && result.is_err() {
+        self.status = if attempt != CheckAttempt::Manual && result.is_err() {
             match self.schedule.cached_outcome() {
                 Some(outcome @ CheckOutcome::Available(_)) => UpdateStatus::Finished(Ok(outcome)),
                 _ => UpdateStatus::Finished(result),
@@ -259,11 +261,7 @@ impl App {
             icon,
             main_window: RefCell::new(None),
             main_tab: Cell::new(0),
-            update_check: Arc::new(Mutex::new(UpdateCheck {
-                status,
-                schedule,
-                observer: None,
-            })),
+            update_check: Arc::new(Mutex::new(UpdateCheck { status, schedule })),
             update_fetch: Cell::new(update_check::check),
             automatic_update_timer: Timer::default(),
             update_transfer: Arc::new(Mutex::new(UpdateTransfer::Idle)),
@@ -338,6 +336,13 @@ impl App {
     }
 
     fn connect_tray(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.tray.on_update_check_finished(move || {
+            if let Some(app) = weak.upgrade() {
+                app.refresh_update_status();
+                app.arm_automatic_update_check(false);
+            }
+        });
         #[cfg(not(target_os = "windows"))]
         {
             let weak = Rc::downgrade(self);

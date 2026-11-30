@@ -5,12 +5,18 @@ pub(super) fn expression_latex(text: &str) -> Option<String> {
     if text.chars().count() <= 1 {
         return None;
     }
+    // SMI marks literal clipboard fragments such as $pi$ and $a/b$ as LaTeX.
+    let trimmed = text.trim();
+    if trimmed.starts_with('$') && trimmed.ends_with('$') {
+        return Some(trimmed.to_owned());
+    }
     let node = r#try::math_answer::recognize_inline(text, true)?;
     // A bare name is still a command. Let the live editor create its slots.
     if node.kind == r#try::math_editor::Kind::Operator && !text.contains('\\') {
         return None;
     }
-    Some(node.tex())
+    // The clipboard reader also needs to distinguish parsed LaTeX from typing.
+    Some(format!("${}$", node.tex()))
 }
 
 pub(super) fn normalize(access: impl ClipboardAccess) -> impl ClipboardAccess {
