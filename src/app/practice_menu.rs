@@ -11,7 +11,7 @@ impl App {
             }
         });
         let weak = Rc::downgrade(self);
-        window.on_practice_action(move |action, minutes| {
+        window.on_practice_action(move |action, value| {
             let Some(app) = weak.upgrade() else { return };
             // Resolve identity before closing the popup can release its owner
             // or an expired feedback timer can dismiss this particular card.
@@ -36,8 +36,8 @@ impl App {
                     app.report(result, "");
                 }
                 PracticeAction::Pause => {
-                    if [60, 120, 180].contains(&minutes) {
-                        app.set_pause(minutes);
+                    if [60, 120, 180].contains(&value) {
+                        app.set_pause(value);
                     }
                 }
                 PracticeAction::CustomPause => {
@@ -47,6 +47,25 @@ impl App {
                 PracticeAction::ToggleCardLock => {
                     let locked = !app.library.borrow().settings.practice_card_locked;
                     app.set_practice_card_locked(locked);
+                }
+                PracticeAction::SetAnswerMode => {
+                    let Some(mode) = usize::try_from(value)
+                        .ok()
+                        .and_then(|index| AnswerMode::ALL.get(index).copied())
+                    else {
+                        return;
+                    };
+                    if let Err(error) = app.switch_practice_answer_mode(id, mode) {
+                        app.notify(&error, true);
+                        if let Some(session) = app
+                            .practice
+                            .borrow()
+                            .as_ref()
+                            .filter(|session| session.diagnostic_id == id)
+                        {
+                            session.window.invoke_focus_practice();
+                        }
+                    }
                 }
                 PracticeAction::RecordProblem => {
                     if let Some(context) = problem {

@@ -16,6 +16,7 @@ export component DesktopButton inherits Rectangle {
     in property <bool> tab-stop: true;
     out property <bool> has-focus: keyboard.has-focus;
     out property <bool> pointer-activation;
+    out property <bool> pointer-hovered: hit-area.has-hover && !hit-area.pressed;
     private property <bool> hovered: root.highlighted || hit-area.has-hover;
     private property <color> action-ink: root.destructive ? Theme.danger-ink : root.caution ? Theme.caution-ink : Theme.ink;
     private property <color> filled-ink: root.destructive ? Theme.on-danger : root.caution ? Theme.on-caution : Theme.primary-ink;

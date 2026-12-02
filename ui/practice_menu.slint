@@ -2,8 +2,17 @@ import { Theme } from "theme.slint";
 import { DesktopButton } from "desktop_controls.slint";
 import { EntranceMotion } from "controls.slint";
 
-export enum PracticeAction { exclude-question, pause, custom-pause, toggle-card-lock, record-problem }
+export enum PracticeAction { exclude-question, pause, custom-pause, toggle-card-lock, set-answer-mode, record-problem }
 export enum ProblemRecordStatus { idle, saved, failed }
+enum MenuPage { actions, pause, answer-modes, confirm-mode }
+
+component SubmenuButton inherits DesktopButton {
+    Text {
+        x: parent.width - 22px; width: 12px; height: parent.height;
+        text: "›"; font-size: 17px; color: Theme.muted;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
 
 // A window-local popup keeps card geometry and the current answer unchanged.
 export component PracticeMenu inherits Rectangle {
@@ -12,17 +21,31 @@ export component PracticeMenu inherits Rectangle {
     in property <length> viewport-width;
     in property <length> viewport-height;
     in property <bool> card-locked;
+    in property <int> answer-mode: -1;
+    in property <bool> choice-available;
+    in property <bool> judgment-available;
+    in property <bool> has-answer-draft;
     in property <ProblemRecordStatus> problem-record-status: ProblemRecordStatus.idle;
     in property <string> problem-record-error;
     out property <bool> opened: popup.is-open;
     out property <length> menu-width: min(240px, root.viewport-width - 16px);
-    out property <length> menu-height: root.pause-page ? 171px : 147px;
+    out property <length> menu-height: root.page == MenuPage.pause ? 171px
+        : root.page == MenuPage.answer-modes ? 139px
+        : root.page == MenuPage.confirm-mode ? 120px
+        : root.actions-height;
     out property <length> menu-left: min(max(root.anchor-x, 8px), root.viewport-width - root.menu-width - 8px);
-    out property <length> menu-top: min(max(root.anchor-y, 8px), root.viewport-height - root.menu-height - 8px);
+    // Shorter submenus keep their anchor so a hover doesn't move the menu under the pointer.
+    out property <length> menu-top: min(max(root.anchor-y, 8px),
+        root.viewport-height - max(root.actions-height, root.menu-height) - 8px);
+    private property <length> actions-height: root.answer-mode >= 0 ? 179px : 147px;
     private property <length> anchor-x;
     private property <length> anchor-y;
-    private property <bool> pause-page;
-    private property <int> last-index: root.pause-page ? 4 : 3;
+    private property <MenuPage> page;
+    private property <int> next-mode;
+    private property <int> last-index: root.page == MenuPage.pause ? 4
+        : root.page == MenuPage.answer-modes ? 3
+        : root.page == MenuPage.confirm-mode ? 1
+        : root.answer-mode >= 0 ? 4 : 3;
     private property <int> cursor;
     private property <bool> keyboard-used;
     private property <bool> animate-opening;
@@ -33,20 +56,48 @@ export component PracticeMenu inherits Rectangle {
     public function open(x: length, y: length, animated: bool) {
         if popup.is-open { popup.close(); }
         root.anchor-x = x; root.anchor-y = y;
-        root.pause-page = false; root.cursor = 0; root.keyboard-used = !animated;
+        root.page = MenuPage.actions; root.cursor = 0; root.keyboard-used = !animated;
         root.animate-opening = animated;
         popup.show();
     }
     public function close() { popup.close(); }
-    function choose(action: PracticeAction, minutes: int) { popup.close(); root.activated(action, minutes); }
+    function cancel() { popup.close(); root.cancelled(); }
+    function choose(action: PracticeAction, value: int) { popup.close(); root.activated(action, value); }
+    function mode-available(index: int) -> bool {
+        return index == 0 || (index == 1 && root.choice-available) || (index == 2 && root.judgment-available);
+    }
+    function back() {
+        if root.page == MenuPage.confirm-mode {
+            root.page = MenuPage.answer-modes; root.cursor = root.next-mode + 1;
+        } else {
+            root.cursor = root.page == MenuPage.pause ? 1 : 3;
+            root.page = MenuPage.actions;
+        }
+    }
+    function choose-mode(mode: int) {
+        if !root.mode-available(mode) { return; }
+        if mode == root.answer-mode { root.cancel(); }
+        else if root.has-answer-draft {
+            root.next-mode = mode; root.page = MenuPage.confirm-mode; root.cursor = 0;
+        } else { root.choose(PracticeAction.set-answer-mode, mode); }
+    }
     function activate(index: int) {
-        if root.pause-page {
-            if index == 0 { root.pause-page = false; root.cursor = 1; }
+        if root.page == MenuPage.pause {
+            if index == 0 { root.back(); }
             else if index == 4 { root.choose(PracticeAction.custom-pause, 0); }
             else { root.choose(PracticeAction.pause, index * 60); }
+        } else if root.page == MenuPage.answer-modes {
+            if index == 0 { root.back(); }
+            else { root.choose-mode(index - 1); }
+        } else if root.page == MenuPage.confirm-mode {
+            if index == 0 { root.cancel(); }
+            else { root.choose(PracticeAction.set-answer-mode, root.next-mode); }
         } else if index == 0 { root.choose(PracticeAction.exclude-question, 0); }
-        else if index == 1 { root.pause-page = true; root.cursor = 0; }
+        else if index == 1 { root.page = MenuPage.pause; root.cursor = 0; }
         else if index == 2 { root.choose(PracticeAction.toggle-card-lock, 0); }
+        else if index == 3 && root.answer-mode >= 0 {
+            root.page = MenuPage.answer-modes; root.cursor = root.answer-mode + 1;
+        }
         else if root.problem-record-status != ProblemRecordStatus.saved { root.activated(PracticeAction.record-problem, 0); }
     }
     popup := PopupWindow {
@@ -63,10 +114,13 @@ export component PracticeMenu inherits Rectangle {
                 capture-key-pressed(event) => {
                     root.keyboard-used = true;
                     if event.text == Key.Escape {
-                        popup.close(); root.cancelled(); return accept;
+                        root.cancel(); return accept;
                     }
-                    if event.text == Key.LeftArrow && root.pause-page { root.pause-page = false; root.cursor = 1; return accept; }
-                    if event.text == Key.RightArrow && !root.pause-page && root.cursor == 1 { root.activate(1); return accept; }
+                    if event.text == Key.LeftArrow && root.page != MenuPage.actions { root.back(); return accept; }
+                    if event.text == Key.RightArrow && root.page == MenuPage.actions
+                        && (root.cursor == 1 || (root.cursor == 3 && root.answer-mode >= 0)) {
+                        root.activate(root.cursor); return accept;
+                    }
                     if event.text == Key.UpArrow { root.cursor = max(0, root.cursor - 1); return accept; }
                     if event.text == Key.DownArrow { root.cursor = min(root.last-index, root.cursor + 1); return accept; }
                     if event.text == Key.Tab {
@@ -81,7 +135,7 @@ export component PracticeMenu inherits Rectangle {
                 }
                 VerticalLayout {
                     padding: 5px; spacing: 0px;
-                    if !root.pause-page : VerticalLayout {
+                    if root.page == MenuPage.actions : VerticalLayout {
                         spacing: 0px;
                         DesktopButton {
                             width: parent.width; text: @tr("不再练习此题");
@@ -90,25 +144,36 @@ export component PracticeMenu inherits Rectangle {
                             activated => { root.activate(0); }
                             Tooltip { text: @markdown("\{@tr("可在知识包中重新勾选")}"); }
                         }
-                        Rectangle {
-                            height: 32px;
-                            DesktopButton {
-                                width: parent.width; text: @tr("暂离");
-                                glyph: @image-url("../assets/step_away.svg");
-                                highlighted: root.keyboard-used && root.cursor == 1;
-                                activated => { root.activate(1); }
-                            }
-                            Text {
-                                x: parent.width - 22px; width: 12px; height: parent.height;
-                                text: "›"; font-size: 17px; color: Theme.muted;
-                                horizontal-alignment: center; vertical-alignment: center;
-                            }
+                        SubmenuButton {
+                            width: parent.width; text: @tr("暂离");
+                            glyph: @image-url("../assets/step_away.svg");
+                            highlighted: root.keyboard-used && root.cursor == 1;
+                            activated => { root.activate(1); }
                         }
                         DesktopButton {
                             width: parent.width; text: root.card-locked ? @tr("解锁卡片") : @tr("锁定卡片");
                             glyph: root.card-locked ? @image-url("../assets/unlock_card.svg") : @image-url("../assets/lock_card.svg");
                             highlighted: root.keyboard-used && root.cursor == 2;
                             activated => { root.activate(2); }
+                        }
+                        if root.answer-mode >= 0 : Rectangle {
+                            height: 32px;
+                            type-button := SubmenuButton {
+                                width: parent.width; text: @tr("题型");
+                                glyph: @image-url("../assets/adjustments.svg");
+                                highlighted: root.keyboard-used && root.cursor == 3;
+                                activated => { root.activate(3); }
+                            }
+                            Timer {
+                                interval: 200ms;
+                                running: root.opened && type-button.pointer-hovered;
+                                triggered => {
+                                    if self.running && root.page == MenuPage.actions && root.answer-mode >= 0 {
+                                        root.keyboard-used = false;
+                                        root.activate(3);
+                                    }
+                                }
+                            }
                         }
                         Rectangle {
                             height: 9px;
@@ -120,18 +185,62 @@ export component PracticeMenu inherits Rectangle {
                             text: root.problem-record-status == ProblemRecordStatus.saved ? @tr("已在本地记录") : root.problem-record-status == ProblemRecordStatus.failed ? @tr("记录失败，重试") : @tr("记录此题问题");
                             enabled: root.problem-record-status != ProblemRecordStatus.saved;
                             destructive: root.problem-record-status == ProblemRecordStatus.failed;
-                            highlighted: root.keyboard-used && root.cursor == 3;
-                            activated => { root.activate(3); }
+                            highlighted: root.keyboard-used && root.cursor == root.last-index;
+                            activated => { root.activate(root.last-index); }
                             Tooltip { text: @markdown("\{root.problem-record-status == ProblemRecordStatus.failed ? root.problem-record-error : @tr("保存到数据目录的 bug_reports 文件夹")}"); }
                         }
                     }
-                    if root.pause-page : VerticalLayout {
+                    if root.page == MenuPage.pause || root.page == MenuPage.answer-modes : VerticalLayout {
                         spacing: 0px;
                         DesktopButton { width: parent.width; text: "‹  " + @tr("返回"); highlighted: root.keyboard-used && root.cursor == 0; activated => { root.activate(0); } }
                         Rectangle { height: 1px; background: Theme.border; }
-                        for label[index] in [@tr("1 小时"), @tr("2 小时"), @tr("3 小时"), @tr("自定…")] : DesktopButton {
-                            width: parent.width; text: label; highlighted: root.keyboard-used && root.cursor == index + 1;
-                            activated => { root.activate(index + 1); }
+                        if root.page == MenuPage.pause : VerticalLayout {
+                            for label[index] in [@tr("1 小时"), @tr("2 小时"), @tr("3 小时"), @tr("自定…")] : DesktopButton {
+                                width: parent.width; text: label; highlighted: root.keyboard-used && root.cursor == index + 1;
+                                activated => { root.activate(index + 1); }
+                            }
+                        }
+                        if root.page == MenuPage.answer-modes : VerticalLayout {
+                            for label[index] in [@tr("填空"), @tr("选择"), @tr("判断")] : Rectangle {
+                                height: 32px; border-radius: 6px;
+                                background: root.keyboard-used && root.cursor == index + 1
+                                    && !root.mode-available(index) ? Theme.hover : transparent;
+                                DesktopButton {
+                                    width: parent.width; text: label; enabled: root.mode-available(index);
+                                    highlighted: root.keyboard-used && root.cursor == index + 1;
+                                    accessible-role: radio-button; accessible-checkable: true;
+                                    accessible-checked: root.answer-mode == index;
+                                    activated => { root.choose-mode(index); }
+                                }
+                                if root.answer-mode == index : Image {
+                                    x: parent.width - 24px; y: (parent.height - self.height) / 2;
+                                    width: 12px; height: 12px;
+                                    source: @image-url("../assets/check_mark.svg"); colorize: Theme.ink;
+                                }
+                                if !root.mode-available(index) : Tooltip {
+                                    text: @markdown("\{index == 1 ? @tr("本题缺少两个干扰项") : @tr("本题缺少判断陈述")}");
+                                }
+                            }
+                        }
+                    }
+                    if root.page == MenuPage.confirm-mode : VerticalLayout {
+                        Rectangle {
+                            height: 46px;
+                            Text {
+                                x: 12px; width: parent.width - 24px; height: parent.height;
+                                text: @tr("切换题型会清空当前作答。"); font-size: 13px; color: Theme.muted;
+                                vertical-alignment: center; wrap: word-wrap;
+                            }
+                        }
+                        DesktopButton {
+                            width: parent.width; text: @tr("继续答题");
+                            highlighted: root.keyboard-used && root.cursor == 0;
+                            activated => { root.cancel(); }
+                        }
+                        DesktopButton {
+                            width: parent.width; text: @tr("切换并清空"); caution: true;
+                            highlighted: root.keyboard-used && root.cursor == 1;
+                            activated => { root.activate(1); }
                         }
                     }
                 }

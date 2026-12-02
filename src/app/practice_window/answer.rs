@@ -168,7 +168,12 @@ impl App {
             if !session.finish_answer_feedback(correct, choice) {
                 return;
             }
-            session.review_token.take()
+            let token = session.review_token.take();
+            if session.prepared.mode == AnswerMode::Input && session.answer_cues_seen {
+                None
+            } else {
+                token
+            }
         };
         if correct {
             self.arm_card_close();
@@ -368,6 +373,7 @@ mod tests {
             awaiting_interaction: false,
             input_guard: None,
             review_token: None,
+            answer_cues_seen: false,
             input_history: RefCell::default(),
             last_attempt: None,
             close_countdown: CloseCountdown::default(),
@@ -459,8 +465,8 @@ mod tests {
 
         card.invoke_open_context_menu(anchor.0, anchor.1);
         paint(&adapter);
-        key(&card, &adapter, Key::End);
-        key(&card, &adapter, Key::UpArrow);
+        key(&card, &adapter, Key::DownArrow);
+        key(&card, &adapter, Key::DownArrow);
         key(&card, &adapter, Key::Return);
         assert!(!card.get_context_menu_open());
         assert!(!card.get_card_locked());
@@ -468,6 +474,118 @@ mod tests {
         assert!(!app.store.load().unwrap().settings.practice_card_locked);
         assert_eq!(card.get_answer_text(), "draft");
         assert!(app.practice.borrow().is_some());
+        card.hide().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn changing_the_live_type_saves_the_preference_without_counting_cued_recall() {
+        let adapter = software_window();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let library = store.load().unwrap();
+        let pack = library
+            .packs
+            .iter()
+            .find(|p| p.id == "math_recall")
+            .unwrap();
+        let authored = pack.cards.first().unwrap();
+        let question = Question {
+            key: QuestionKey {
+                pack_id: pack.id.clone(),
+                card_id: authored.id.clone().unwrap(),
+            },
+            card: authored.clone(),
+        };
+        let floating = Rc::new(FloatingWindow::new(&library.settings));
+        let app = App::new(store, library, floating).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        app.learner
+            .borrow_mut()
+            .choose(&app.library.borrow(), None, now, &mut rand::rng())
+            .unwrap();
+        let card = PracticeWindow::new().unwrap();
+        card.global::<crate::Theme>()
+            .set_motion(crate::MotionPreference::Reduced);
+        card.show().unwrap();
+        adapter.set_size(MIN_CARD_SIZE);
+        let present = |id, mode| {
+            app.cancel_card_close();
+            card.set_feedback(0);
+            let mut active = session(&card);
+            active.diagnostic_id = id;
+            active.question = question.clone();
+            active.prepared =
+                PreparedQuestion::new(&question.card, mode, &mut rand::rng()).unwrap();
+            active.answer_cues_seen = mode != AnswerMode::Input;
+            active.review_token =
+                app.learner
+                    .borrow_mut()
+                    .presented(&question, mode, now, LearningOrigin::Manual);
+            assert!(active.review_token.is_some());
+            apply_question(&card, &active.prepared);
+            app.bind_practice_menu(&card, id);
+            app.practice.replace(Some(active));
+            app.prepare_practice_math();
+            paint(&adapter);
+        };
+        let saved_mode = || {
+            app.store
+                .load()
+                .unwrap()
+                .card_answer_mode(&question.key.pack_id, &question.key.card_id)
+        };
+        let review_path = directory.path().join("learning_state.json");
+        let switch_to = |mode: AnswerMode| {
+            card.invoke_practice_action(PracticeAction::SetAnswerMode, mode.index());
+            paint(&adapter);
+            assert_eq!(card.get_answer_mode(), mode.index());
+            assert_eq!(saved_mode(), mode);
+        };
+
+        present(10, AnswerMode::Input);
+        app.edit_structured_math(|math| {
+            math.insert("x");
+            true
+        });
+        assert!(card.get_input_math_mode());
+        switch_to(AnswerMode::MultipleChoice);
+        assert!(!card.get_input_math_mode());
+        assert!(card.get_answer_text().is_empty());
+        assert_eq!(card.get_options().row_count(), 3);
+        switch_to(AnswerMode::TrueFalse);
+        assert_eq!(
+            &*card.get_prompt(),
+            question.card.true_false.as_ref().unwrap().statement
+        );
+        assert_eq!(card.get_options().row_count(), 2);
+        assert!(!review_path.exists(), "Switching alone has no grade");
+        assert_eq!(app.practice.borrow().as_ref().unwrap().diagnostic_id, 10);
+        app.choose_answer(0);
+        assert_eq!(card.get_feedback(), 1);
+        let judged = std::fs::read(&review_path).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&judged).unwrap();
+        assert_eq!(
+            record["presentations"], 1,
+            "Switching does not advance the schedule"
+        );
+        assert_eq!(record["reviews"][0]["mode"], "true_false");
+        app.switch_practice_answer_mode(10, AnswerMode::Input)
+            .unwrap();
+        assert_eq!(saved_mode(), AnswerMode::TrueFalse, "Feedback is final");
+
+        present(11, saved_mode());
+        switch_to(AnswerMode::Input);
+        assert!(card.get_input_math_mode());
+        assert_eq!(&*card.get_prompt(), question.card.prompt);
+        app.edit_structured_math(|math| {
+            math.insert("cos(x)");
+            true
+        });
+        app.submit_answer("");
+        assert_eq!(card.get_feedback(), 1);
+        assert_eq!(std::fs::read(&review_path).unwrap(), judged);
+        app.cancel_card_close();
         card.hide().unwrap();
     }
 

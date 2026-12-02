@@ -5,6 +5,7 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel, SharedPix
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 use support::{click, key, paint, software_window};
 
@@ -245,6 +246,108 @@ fn right_click_menu_routes_commands_once_and_escape_keeps_the_card() {
         ]
     );
     assert_eq!(card.get_answer_text(), "draft");
+    card.hide().unwrap();
+}
+
+#[test]
+fn hovering_answer_type_opens_choices_and_protects_the_draft() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_prompt("hesitate".into());
+    card.set_choice_available(true);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let received = actions.clone();
+    card.on_practice_action(move |action, value| received.borrow_mut().push((action, value)));
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    paint(&adapter);
+    let click_row = |offset| {
+        click(
+            &card,
+            &adapter,
+            card.get_context_menu_left() + 22.0,
+            card.get_context_menu_top() + offset,
+        );
+    };
+    let move_to_row = |offset| {
+        card.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(
+                card.get_context_menu_left() + 22.0,
+                card.get_context_menu_top() + offset,
+            ),
+        });
+        paint(&adapter);
+    };
+    let wait_for_hover = || {
+        std::thread::sleep(Duration::from_millis(260));
+        paint(&adapter);
+    };
+    let hover_types = || {
+        let top = card.get_context_menu_top();
+        move_to_row(117.0);
+        wait_for_hover();
+        assert!(card.get_context_menu_open());
+        assert_eq!(card.get_context_menu_height(), 139.0);
+        assert_eq!(card.get_context_menu_top(), top);
+    };
+
+    right_click(&card, &adapter, 312.0, 280.0);
+    move_to_row(117.0);
+    move_to_row(85.0);
+    wait_for_hover();
+    assert_eq!(
+        card.get_context_menu_height(),
+        179.0,
+        "Moving away cancels hover"
+    );
+    hover_types();
+    assert!(actions.borrow().is_empty(), "Hover never selects a type");
+    key(&card, &adapter, Key::LeftArrow);
+    wait_for_hover();
+    assert_eq!(
+        card.get_context_menu_height(),
+        179.0,
+        "Back returns to the actions"
+    );
+    key(&card, &adapter, Key::RightArrow);
+    assert_eq!(
+        card.get_context_menu_height(),
+        139.0,
+        "Keyboard can still open the submenu"
+    );
+    save_preview("practice_answer_types", &paint(&adapter));
+    click_row(118.0);
+    assert!(card.get_context_menu_open());
+    assert!(actions.borrow().is_empty(), "Judgment lacks a statement");
+    click_row(54.0);
+    assert!(!card.get_context_menu_open());
+    assert!(
+        actions.borrow().is_empty(),
+        "The current type needs no write"
+    );
+
+    card.set_answer_text("draft".into());
+    right_click(&card, &adapter, 312.0, 280.0);
+    hover_types();
+    click_row(86.0);
+    assert_eq!(card.get_context_menu_height(), 120.0);
+    assert!(actions.borrow().is_empty());
+    key(&card, &adapter, Key::Return);
+    assert!(!card.get_context_menu_open());
+    assert_eq!(card.get_answer_text(), "draft");
+    assert!(
+        actions.borrow().is_empty(),
+        "Enter defaults to keeping the draft"
+    );
+
+    right_click(&card, &adapter, 312.0, 280.0);
+    hover_types();
+    click_row(86.0);
+    key(&card, &adapter, Key::DownArrow);
+    key(&card, &adapter, Key::Return);
+    assert!(!card.get_context_menu_open());
+    assert_eq!(&*actions.borrow(), &[(PracticeAction::SetAnswerMode, 1)]);
     card.hide().unwrap();
 }
 

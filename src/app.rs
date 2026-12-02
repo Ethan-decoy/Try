@@ -170,6 +170,7 @@ struct PracticeSession {
     awaiting_interaction: bool,
     input_guard: Option<ReminderInputGuard>,
     review_token: Option<ReviewToken>,
+    answer_cues_seen: bool,
     input_history: RefCell<InputHistory>,
     last_attempt: Option<r#try::problem_report::AnswerAttempt>,
     close_countdown: practice_window::CloseCountdown,

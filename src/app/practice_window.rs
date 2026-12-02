@@ -168,19 +168,16 @@ impl App {
             prepared.knowledge_only
         );
         window.set_app_icon(self.icon.clone());
-        window.set_answer_mode(prepared.mode.index());
-        window.set_formula_input_allowed(prepared.allows_formula_input());
+        window.set_choice_available(question.card.supports(AnswerMode::MultipleChoice));
+        window.set_judgment_available(question.card.supports(AnswerMode::TrueFalse));
         window.set_knowledge_only(prepared.knowledge_only);
         window.set_awaiting_interaction(awaiting_interaction);
-        window.set_has_prompt(prepared.has_prompt());
-        window.set_prompt(prepared.prompt.text.clone().into());
-        window.set_standard_answer(prepared.answer.text.clone().into());
+        apply_question(&window, &prepared);
         if let Some(image) = question_image {
             window.set_question_image(image.image);
             window.set_question_image_width(image.width as f32);
             window.set_question_image_height(image.height as f32);
         }
-        formula_presentation::apply_practice(&window, &prepared, window.get_pixel_scale());
         let native_ready = self.bind_practice_window(&window, diagnostic_id, awaiting_interaction);
         self.reminder_timer.stop();
         self.previous_question.replace(Some(question.key.clone()));
@@ -193,6 +190,7 @@ impl App {
             awaiting_interaction,
             input_guard: None,
             review_token: None,
+            answer_cues_seen: mode != AnswerMode::Input,
             input_history: RefCell::default(),
             last_attempt: None,
             close_countdown: CloseCountdown::default(),
@@ -300,6 +298,47 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn switch_practice_answer_mode(&self, id: u64, mode: AnswerMode) -> AppResult<()> {
+        let (key, prepared) = {
+            let practice = self.practice.borrow();
+            let Some(session) = practice.as_ref().filter(|session| {
+                session.diagnostic_id == id
+                    && !session.answered
+                    && !session.prepared.knowledge_only
+                    && session.prepared.mode != mode
+            }) else {
+                return Ok(());
+            };
+            let prepared = PreparedQuestion::new(&session.question.card, mode, &mut rand::rng())?;
+            (session.question.key.clone(), prepared)
+        };
+        self.save_library_edit(|library| {
+            library.set_card_answer_mode(&key.pack_id, &key.card_id, mode)
+        })?;
+        self.close_structured_math_for(true);
+        let window = {
+            let mut practice = self.practice.borrow_mut();
+            let session = practice.as_mut().expect("the active card was just checked");
+            session.review_token = session
+                .review_token
+                .take()
+                .and_then(|token| token.with_mode(&session.question, mode));
+            session.answer_cues_seen |= mode != AnswerMode::Input;
+            session.prepared = prepared;
+            session.input_history.replace(InputHistory::default());
+            let window = &session.window;
+            window.set_answer_text("".into());
+            window.set_input_error("".into());
+            sync_answer_position(session, 0, 0, true);
+            apply_question(window, &session.prepared);
+            window.clone_strong()
+        };
+        self.prepare_practice_math();
+        window.invoke_focus_new_question_type();
+        self.refresh();
+        Ok(())
+    }
+
     pub(super) fn place_practice(&self, session: &PracticeSession) {
         self.floating
             .place(session.window.window(), session.window.get_frame_scale());
@@ -369,4 +408,13 @@ impl App {
         self.arm_reminder();
         self.resume_ready_update();
     }
+}
+
+fn apply_question(window: &PracticeWindow, prepared: &PreparedQuestion) {
+    window.set_answer_mode(prepared.mode.index());
+    window.set_formula_input_allowed(prepared.allows_formula_input());
+    window.set_has_prompt(prepared.has_prompt());
+    window.set_prompt(prepared.prompt.text.clone().into());
+    window.set_standard_answer(prepared.answer.text.clone().into());
+    formula_presentation::apply_practice(window, prepared, window.get_pixel_scale());
 }

@@ -274,6 +274,8 @@ export component PracticeWindow inherits Window {
     private property <length> correction-offset: Theme.spatial-motion && root.feedback == 2
         ? (1 - root.answer-reveal) * 6px : 0px;
     in property <int> answer-mode: 0;
+    in property <bool> choice-available;
+    in property <bool> judgment-available;
     in property <bool> knowledge-only;
     in property <bool> awaiting-interaction;
     private property <bool> accepts-text-answer: !root.knowledge-only && root.answer-mode == 0
@@ -344,6 +346,10 @@ export component PracticeWindow inherits Window {
         let position = practice-scroll.content-y;
         root.focus-answer();
         practice-scroll.content-y = position;
+    }
+    public function focus-new-question-type() {
+        practice-scroll.content-y = 0px;
+        if !root.awaiting-interaction { root.focus-practice(); }
     }
     public function resume-answer-input() {
         if !root.accepts-text-answer { return; }
@@ -417,7 +423,7 @@ export component PracticeWindow inherits Window {
                     }
                 }
             }
-            if !root.knowledge-only && root.answer-mode != 0 && root.feedback == 0 {
+            if !root.knowledge-only && root.answer-mode != 0 && root.feedback == 0 && !root.context-menu-open {
                 if event.text == "1" { root.choose-answer(0); return accept; }
                 if event.text == "2" { root.choose-answer(1); return accept; }
                 if root.answer-mode == 1 && event.text == "3" { root.choose-answer(2); return accept; }
@@ -677,6 +683,11 @@ export component PracticeWindow inherits Window {
     card-menu := PracticeMenu {
         viewport-width: root.width; viewport-height: root.height;
         card-locked: root.card-locked;
+        answer-mode: !root.knowledge-only && root.feedback == 0 ? root.answer-mode : -1;
+        choice-available: root.choice-available;
+        judgment-available: root.judgment-available;
+        has-answer-draft: root.answer-mode == 0 && (root.answer-text != ""
+            || (MathInputState.open && MathInputState.formula.has-content));
         problem-record-status: root.problem-record-status;
         problem-record-error: root.problem-record-error;
         state-changed(opened) => { root.context-menu-changed(opened); }

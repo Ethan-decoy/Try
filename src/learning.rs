@@ -121,6 +121,18 @@ pub struct ReviewToken {
     origin: Origin,
 }
 
+impl ReviewToken {
+    /// Keep the presentation time and sequence when the same card changes answer mode.
+    pub fn with_mode(mut self, question: &Question, mode: AnswerMode) -> Option<Self> {
+        if self.key != question.key || self.fingerprint != fingerprint(&question.card, self.mode) {
+            return None;
+        }
+        self.mode = mode;
+        self.fingerprint = fingerprint(&question.card, mode);
+        Some(self)
+    }
+}
+
 /// Lazily loads only on answering practice. Failed loads preserve the original
 /// file and fall back to uniform practice until restart; they never overwrite it.
 pub struct Learner {
