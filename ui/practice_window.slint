@@ -172,9 +172,9 @@ export component PracticeWindow inherits Window {
     preferred-height: root.target-height;
     min-height: root.fixed-size ? root.target-height : root.min-card-height;
     max-height: root.fixed-size ? root.target-height : root.max-card-height;
-    // Native resize events assign height. Follow content changes only when they
-    // would not compete with a drag or replace a manually chosen size.
-    changed target-height => { if !root.resizing { root.height = root.target-height; } }
+    callback request-card-height(length);
+    // The backend applies the new layout size together with the native resize.
+    changed target-height => { if !root.resizing { root.request-card-height(root.target-height); } }
     default-font-size: 18px;
     private property <color> card-color: root.feedback == 1 ? Theme.correct : root.feedback == 2 ? Theme.wrong : Theme.panel;
     animate card-color { duration: root.feedback == 0 ? 0ms : Theme.tint-duration; easing: ease-out; }

@@ -328,6 +328,90 @@ fn native_practice_text_layout() {
     assert!(checks.finished.get(), "Native practice text layout failed");
 }
 
+#[test]
+#[ignore = "opens and resizes a native card from the reminder timer"]
+fn native_reminder_resize() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::open(profile.path().to_owned()).unwrap();
+    let mut library = store.load().unwrap();
+    library.settings.focus_on_reminder = false;
+    library.settings.auto_check_updates = false;
+    library.settings.practice_card_locked = true;
+    library.settings.practice_card_size = Some(r#try::window_position::PracticeCardSize {
+        width: 320,
+        height: 288,
+    });
+    library.settings.enabled_pack_ids = vec![library.packs[0].id.clone()];
+    library.packs[0].cards.truncate(1);
+    store.save(&library).unwrap();
+
+    let floating = Rc::new(FloatingWindow::new(&library.settings));
+    let hook = floating.clone();
+    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
+    builder.with_any_thread(true);
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .with_winit_event_loop_builder(builder)
+        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
+        .select()
+        .unwrap();
+
+    let app = App::new(store, library, floating).unwrap();
+    app.reminder_environment.set(|_| true);
+    app.wait_for_reminder(chrono::Local::now() + chrono::Duration::milliseconds(50));
+    let finished = Rc::new(Cell::new(false));
+    let completed = finished.clone();
+    let phase = Cell::new(0);
+    let check = Timer::default();
+    let active = app.clone();
+    check.start(TimerMode::Repeated, Duration::from_millis(25), move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(card) = active
+                .practice
+                .borrow()
+                .as_ref()
+                .map(|session| session.window.clone_strong())
+            else {
+                return;
+            };
+            assert!(card.get_card_locked());
+            let window = card.window();
+            let expected_height = if phase.get() == 1 { 300.0 } else { 288.0 };
+            let expected =
+                slint::LogicalSize::new(320.0, expected_height).to_physical(window.scale_factor());
+            let actual = window.size();
+            if actual != expected {
+                return;
+            }
+            let snapshot = window.take_snapshot().unwrap();
+            assert_eq!(
+                (snapshot.width(), snapshot.height()),
+                (actual.width, actual.height)
+            );
+
+            match phase.get() {
+                0 => card.set_card_height(300.0),
+                1 => card.set_card_height(288.0),
+                _ => {
+                    completed.set(true);
+                    active.quit();
+                }
+            }
+            phase.set(phase.get() + 1);
+        }));
+        if outcome.is_err() {
+            active.quit();
+        }
+    });
+    Timer::single_shot(Duration::from_secs(5), move || app.quit());
+    slint::run_event_loop_until_quit().unwrap();
+    assert!(
+        finished.get(),
+        "The timed card must render at both confirmed heights"
+    );
+}
+
 fn answer_phase(checks: Rc<AnswerChecks>, phase: u8) {
     // Newly shown windows can still be in a DWM transition at 250 ms. Wait
     // before their first desktop comparison; keep repaint-message checks

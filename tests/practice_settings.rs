@@ -579,6 +579,56 @@ fn practice_card_reflows_to_a_manual_size_and_locks_moving_and_resizing() {
 }
 
 #[test]
+fn practice_layout_waits_for_the_confirmed_height_before_drawing() {
+    use slint::platform::WindowEvent;
+
+    let (adapter, elapsed_ms) = timed_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_locked(true);
+    card.set_card_height(288.0);
+    let requested_height = Rc::new(Cell::new(None));
+    let request = requested_height.clone();
+    card.on_request_card_height(move |height| request.set(Some(height)));
+    card.show().unwrap();
+    card.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.25 });
+    adapter.set_size(PhysicalSize::new(400, 360));
+
+    let draw = || {
+        elapsed_ms.set(elapsed_ms.get() + 1);
+        slint::platform::update_timers_and_animations();
+        // Use the confirmed size, as the Winit software surface does.
+        let size = adapter.size();
+        let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(size.width, size.height);
+        adapter.request_redraw();
+        assert!(adapter.draw_if_needed(|renderer| {
+            renderer.render(pixels.make_mut_slice(), size.width as usize);
+        }));
+    };
+    let layout = WindowInner::from_pub(card.window()).window_item().unwrap();
+    let layout_height = || layout.as_pin_ref().height().get();
+
+    draw();
+    card.set_card_height(300.0);
+    draw();
+    assert_eq!(requested_height.get(), Some(300.0));
+    assert_eq!(adapter.size(), PhysicalSize::new(400, 360));
+    assert_eq!(layout_height(), 288.0);
+    adapter.set_size(PhysicalSize::new(400, 375));
+    draw();
+    assert_eq!(layout_height(), 300.0);
+
+    card.set_card_height(288.0);
+    draw();
+    assert_eq!(requested_height.get(), Some(288.0));
+    assert_eq!(layout_height(), 300.0);
+    adapter.set_size(PhysicalSize::new(400, 360));
+    draw();
+    assert_eq!(layout_height(), 288.0);
+    card.hide().unwrap();
+}
+
+#[test]
 fn minimum_card_size_leaves_the_first_formula_keys_reachable() {
     use slint::platform::WindowEvent;
 

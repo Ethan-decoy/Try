@@ -49,6 +49,20 @@ impl App {
         diagnostic_id: u64,
         awaiting_interaction: bool,
     ) -> Rc<Cell<bool>> {
+        let size_window = window.as_weak();
+        window.on_request_card_height(move |height| {
+            let Some(card) = size_window.upgrade() else {
+                return;
+            };
+            let window = card.window();
+            let size = window.size();
+            if size.width != 0 {
+                let height = slint::LogicalSize::new(0.0, height)
+                    .to_physical(window.scale_factor())
+                    .height;
+                window.set_size(slint::PhysicalSize::new(size.width, height));
+            }
+        });
         let weak = Rc::downgrade(self);
         window.on_preview_question_image(move || {
             if let Some(app) = weak.upgrade() {
