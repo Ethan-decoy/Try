@@ -1,21 +1,21 @@
 //! Formula recognition and notation matching; no numeric approximation or algebraic evaluation.
 use crate::math_editor::{self, Kind, Node};
+mod rule;
+pub use rule::Assessment;
+pub(crate) use rule::{assess_edited_formula, matches_edited_literal};
 
 pub fn recognize(input: &str, math_hint: bool) -> Option<Node> {
     let input = input.trim();
     if input.is_empty() || input.chars().count() > 1000 {
         return None;
     }
-    let normalized = if crate::math_structure::is_latex(input) {
-        input.to_owned()
-    } else {
-        input
-            .replace('−', "-")
-            .replace('²', "^2")
-            .replace('³', "^3")
-    };
-    let input = normalized.as_str();
-    let node = if crate::math_structure::is_latex(input) {
+    // Only the expression lexer expands Unicode scripts. Splitting off a
+    // single superscript here would turn x¹² into two successive powers.
+    let node = if input.contains('"')
+        && let Ok(node) = math_editor::expression(input)
+    {
+        node
+    } else if crate::math_structure::is_latex(input) {
         math_editor::from_latex(input).ok()?
     } else if math_hint {
         compact_function(input)
@@ -24,7 +24,7 @@ pub fn recognize(input: &str, math_hint: bool) -> Option<Node> {
             .ok()?
     } else if input
         .chars()
-        .all(|c| c.is_ascii_digit() || ".+- ".contains(c))
+        .all(|c| c.is_ascii_digit() || ".+-− ".contains(c))
         || ["pi", "theta", "alpha", "beta", "gamma", "infinity"].contains(&input)
     {
         notation_expression(input).ok()?
@@ -79,7 +79,9 @@ pub fn incomplete_error(input: &str, math_hint: bool) -> Option<String> {
     };
     match parsed {
         Err(error) => Some(error),
-        Ok(node) if !node.complete() => Some(crate::tr!("请先填写完整的公式。").into()),
+        Ok(node) if !node.complete() || rule::missing_operand(&node) => {
+            Some(crate::tr!("请先填写完整的公式。").into())
+        }
         Ok(node) => node.validate().err(),
     }
 }
@@ -92,87 +94,12 @@ pub fn matches_formula(input: &str, latex: &str, aliases: &[String]) -> bool {
     let Some(supplied) = recognize(input, true) else {
         return false;
     };
-    let supplied = notation(&supplied);
+    let Some(supplied) = notation(&supplied) else {
+        return false;
+    };
     std::iter::once(expected)
         .chain(alternatives)
-        .any(|node| notation(&node) == supplied)
-}
-
-pub(crate) fn matches_edited_formula<'a>(
-    latex: &str,
-    reference: &str,
-    allowed: impl Iterator<Item = &'a str>,
-) -> bool {
-    if latex.trim().is_empty() {
-        return false;
-    }
-    let key = edited_notation(latex);
-    if let Some(key) = &key
-        && edited_notation(reference).as_ref() == Some(key)
-    {
-        return true;
-    }
-    allowed.map(str::trim).any(|spelling| {
-        if key.is_some() && latex.trim() == spelling {
-            return true;
-        }
-        match recognize_inline(spelling, true) {
-            Some(alias) => key.as_ref().is_some_and(|key| {
-                notation(&alias) == *key
-                    || named_atomic_script(&alias) && crate::math_structure::same(latex, spelling)
-            }),
-            None => literal_editor_spelling(latex, spelling),
-        }
-    })
-}
-
-fn edited_notation(latex: &str) -> Option<String> {
-    let node = math_editor::from_latex(latex).ok()?;
-    (node.complete() && node.validate().is_ok()).then(|| notation(&node))
-}
-
-// A term such as sp^3 is also written as a flat LaTeX letter run with a
-// one-character script. Compare that spelling only for a declared alias.
-fn named_atomic_script(alias: &Node) -> bool {
-    matches!(alias.kind, Kind::Power | Kind::Subscript | Kind::SubSup)
-        && alias.children.first().is_some_and(|base| {
-            base.kind == Kind::Literal
-                && base.value.len() > 1
-                && base.value.bytes().all(|c| c.is_ascii_alphabetic())
-        })
-        && alias.children.iter().skip(1).all(|script| {
-            script.kind == Kind::Literal
-                && script.value.len() == 1
-                && script.value.bytes().all(|c| c.is_ascii_alphanumeric())
-        })
-}
-
-pub(crate) fn matches_edited_literal(latex: &str, spelling: &str) -> bool {
-    recognize_inline(spelling, true).is_none() && literal_editor_spelling(latex, spelling)
-}
-
-fn literal_editor_spelling(latex: &str, spelling: &str) -> bool {
-    use slint_math_input::{Action, Editor};
-    if spelling.is_empty() || latex.trim().is_empty() {
-        return false;
-    }
-    if latex.trim() == spelling
-        || math_editor::from_latex(latex).is_ok_and(|node| node.is_text() && node.value == spelling)
-    {
-        return true;
-    }
-    let mut editor = Editor::new();
-    editor.structured_typing = true;
-    // Complete text aliases may be displayed as something else by the
-    // formula editor, e.g. transpose() becomes an upright function name.
-    // Compare the exact preview, including closed delimiters. An empty pair
-    // of parentheses in a literal spelling does not need a formula argument.
-    if editor.apply(Action::Insert(spelling.into())).is_ok() && editor.latex_preview() == latex {
-        return true;
-    }
-    editor.apply(Action::Clear).is_ok()
-        && editor.paste(spelling).is_ok()
-        && editor.latex_preview() == latex
+        .any(|node| notation(&node).is_some_and(|key| key == supplied))
 }
 
 fn notation_expression(input: &str) -> Result<Node, String> {
@@ -198,9 +125,7 @@ fn compact_function(input: &str) -> Option<Node> {
     {
         return None;
     }
-    let mut editor = slint_math_input::Editor::new();
-    editor.paste(input).ok()?;
-    let latex = editor.latex().ok()?;
+    let latex = crate::math_structure::pasted_latex(input)?;
     let node = math_editor::from_latex(&latex).ok()?;
     let call = match node.children.as_slice() {
         [function, argument] => is_function_name(function) && short_operand(argument),
@@ -231,136 +156,8 @@ fn short_operand(node: &Node) -> bool {
                 || crate::math_vocabulary::numeric_variable(&node.value))
 }
 
-fn notation(node: &Node) -> String {
-    let tex = normalize(node.clone(), true).tex();
-    crate::math_structure::key(&tex)
-        .map(|mut key| {
-            normalize_products(&mut key);
-            key.to_string()
-        })
-        .unwrap_or(tex)
-}
-
-/// Answer comparison permits scalar multiplication with or without a dot.
-/// Keep this separate from the lossless keys used by editing and rendering.
-fn normalize_products(value: &mut serde_json::Value) {
-    use serde_json::Value;
-    match value {
-        Value::Object(object) => {
-            for child in object.values_mut() {
-                normalize_products(child);
-            }
-            if let Some(Value::Array(nodes)) = object.get_mut("nodes") {
-                let mut factors: Vec<Value> = Vec::with_capacity(nodes.len());
-                let mut previous_group = false;
-                for node in nodes.iter() {
-                    if !factors.last().is_some_and(function_token)
-                        && let Some(body) = scalar_group(node)
-                    {
-                        // Parentheses delimit a factor. Keep that boundary
-                        // when both sides are numeric, e.g. 2(3) versus 23.
-                        if factors.last().is_some_and(numeric_symbol)
-                            && body.first().is_some_and(numeric_symbol)
-                        {
-                            factors.push(serde_json::json!({"kind":"symbol", "text":"·"}));
-                        }
-                        factors.extend(body.iter().cloned());
-                        previous_group = true;
-                    } else {
-                        if previous_group
-                            && factors.last().is_some_and(numeric_symbol)
-                            && numeric_symbol(node)
-                        {
-                            factors.push(serde_json::json!({"kind":"symbol", "text":"·"}));
-                        }
-                        factors.push(node.clone());
-                        previous_group = false;
-                    }
-                }
-                *nodes = factors;
-                let mut result = Vec::with_capacity(nodes.len());
-                for (index, node) in nodes.iter().enumerate() {
-                    let dot = node.get("kind").and_then(Value::as_str) == Some("symbol")
-                        && matches!(node.get("text").and_then(Value::as_str), Some("·" | "⋅"));
-                    if dot
-                        && let (Some(left), Some(right)) =
-                            (index.checked_sub(1).and_then(|i| nodes.get(i)), nodes.get(index + 1))
-                        && product_operand(left, false)
-                        && product_operand(right, true)
-                        // SMI stores digits separately: erasing this dot would
-                        // merge two numbers, e.g. 2*3 into the number 23.
-                        && !(numeric_symbol(left) && numeric_symbol(right))
-                    {
-                        continue;
-                    }
-                    result.push(node.clone());
-                }
-                *nodes = result;
-            }
-        }
-        Value::Array(array) => array.iter_mut().for_each(normalize_products),
-        _ => {}
-    }
-}
-
-fn scalar_group(node: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
-    use serde_json::Value;
-    if node.get("kind").and_then(Value::as_str) != Some("group")
-        || node.get("open").and_then(Value::as_str) != Some("(")
-        || node.get("close").and_then(Value::as_str) != Some(")")
-        || node.get("closed").and_then(Value::as_bool) != Some(true)
-    {
-        return None;
-    }
-    let body = node.get("body")?.get("nodes")?.as_array()?;
-    let atomic = body.len() == 1 && product_operand(&body[0], false) && !numeric_symbol(&body[0])
-        || body.len() == 2
-            && function_token(&body[0])
-            && body[1].get("kind").and_then(Value::as_str) == Some("group");
-    let number = !body.is_empty()
-        && body.iter().all(numeric_symbol)
-        && body
-            .iter()
-            .filter_map(|node| node.get("text")?.as_str())
-            .collect::<String>()
-            .parse::<f64>()
-            .is_ok();
-    (atomic || number).then_some(body)
-}
-
-fn function_token(node: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    node.get("kind").and_then(Value::as_str) == Some("function")
-        || node.get("kind").and_then(Value::as_str) == Some("script")
-            && node
-                .get("base")
-                .and_then(|base| base.get("nodes"))
-                .and_then(Value::as_array)
-                .is_some_and(|nodes| nodes.len() == 1 && function_token(&nodes[0]))
-}
-
-fn numeric_symbol(node: &serde_json::Value) -> bool {
-    node.get("kind").and_then(serde_json::Value::as_str) == Some("symbol")
-        && node
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|text| {
-                !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || c == '.')
-            })
-}
-
-fn product_operand(node: &serde_json::Value, start: bool) -> bool {
-    match node.get("kind").and_then(serde_json::Value::as_str) {
-        Some("symbol") => node
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|text| {
-                !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '.')
-            }),
-        Some("function") => start,
-        Some("group" | "script" | "fraction" | "root") => true,
-        _ => false,
-    }
+fn notation(node: &Node) -> Option<crate::math_structure::AnswerKey> {
+    crate::math_structure::answer_key(normalize(node.clone(), true).tex())
 }
 
 fn normalize(mut node: Node, grouped_slot: bool) -> Node {
@@ -380,8 +177,10 @@ fn normalize(mut node: Node, grouped_slot: bool) -> Node {
         return normalize(node.children.remove(0), true);
     }
     let is_row = node.kind == Kind::Row;
-    node.children.retain(|child| child.kind != Kind::Space);
     if is_row {
+        // Only row spacing is optional. Fixed-arity nodes use empty spaces
+        // as positional placeholders, e.g. a sum with just a lower bound.
+        node.children.retain(|child| child.kind != Kind::Space);
         let mut children = vec![];
         let mut source = node.children.into_iter().peekable();
         while let Some(mut child) = source.next() {
@@ -517,6 +316,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_parser_fallback_keeps_missing_operator_bounds_in_place() {
+        for reference in [
+            r"\sum_{i}\mathrm{\alpha}",
+            r"\sum^{i}\mathrm{\alpha}",
+            r"\sum_{i}\qquad x_i",
+            r"\oiint_{D}f",
+        ] {
+            assert!(matches_formula(reference, reference, &[]), "{reference}");
+            assert_eq!(
+                assess_edited_formula("x", reference, std::iter::empty()),
+                Assessment::Incorrect
+            );
+        }
+        assert!(!matches_formula(
+            r"\sum_{i}\mathrm{\alpha}",
+            r"\sum^{i}\mathrm{\alpha}",
+            &[],
+        ));
+    }
+
+    #[test]
     fn edited_answers_preserve_declared_aliases_and_actual_script_scope() {
         for (input, reference, alias, expected) in [
             (
@@ -553,7 +373,7 @@ mod tests {
             (r"\frac{u}{}", r"\frac{u}{2}", "u/2", false),
         ] {
             assert_eq!(
-                matches_edited_formula(input, reference, [alias].into_iter()),
+                assess_edited_formula(input, reference, [alias].into_iter()) == Assessment::Correct,
                 expected,
                 "grading {input} against {reference} and {alias}"
             );

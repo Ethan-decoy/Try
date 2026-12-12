@@ -244,6 +244,7 @@ export component AnswerPick inherits Rectangle {
 
 export component ParticipationSwitch inherits Rectangle {
     in property <bool> checked;
+    out property <bool> has-focus: switch-focus.has-focus;
     in property <bool> partial;
     in property <string> label;
     in property <bool> enabled: true;
@@ -301,6 +302,7 @@ export component Disclosure inherits Rectangle {
     in property <int> font-weight: 400;
     out property <bool> pointer-activation;
     callback activated();
+    callback navigate(string) -> bool;
     forward-focus: disclosure-focus;
     preferred-width: label-text.preferred-width + 30px;
     min-width: 0px;
@@ -330,6 +332,8 @@ export component Disclosure inherits Rectangle {
         width: 0px; enabled: root.enabled;
         key-pressed(event) => {
             if event.text == Key.Return || event.text == Key.Space { root.activated(); return accept; }
+            if root.expanded && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && root.navigate(event.text) { return accept; }
             return reject;
         }
     }

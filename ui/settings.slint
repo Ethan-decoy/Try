@@ -1,23 +1,104 @@
 import { DesktopButton, SelectionMenu } from "desktop_controls.slint";
 import { Theme } from "theme.slint";
-import { LineEdit, ScrollView, SpinBox } from "std-widgets.slint";
-import { EntranceMotion, IconButton, SettingsCheck } from "controls.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { EntranceMotion, IconButton, SettingsCheck, TextLink } from "controls.slint";
+
+// Keep the literal draft until submission. An integer-only binding can still
+// hold the last valid prefix when the user is looking at an out-of-range value.
+component TimeInput inherits Rectangle {
+    in property <string> label;
+    in-out property <string> draft;
+    in property <int> maximum;
+    out property <bool> has-focus: field.has-focus;
+    init => { field.select-all(); }
+    out property <int> value: root.draft.character-count <= 4 && root.draft.is-float()
+        ? root.draft.to-float() : 0;
+    out property <bool> valid: root.value >= 1 && root.value <= root.maximum
+        && root.draft == "\{root.value}";
+    out property <string> range-hint: @tr("请输入整数") + " (1–\{root.maximum})";
+    function step(delta: int) {
+        if !root.valid { return; }
+        root.draft = clamp(root.value + delta, 1, root.maximum);
+        field.set-selection-offsets(root.draft.character-count, root.draft.character-count);
+    }
+    height: 36px;
+    horizontal-stretch: 1;
+    background: Theme.canvas;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: !root.valid ? Theme.wrong-ink : field.has-focus ? Theme.focus : Theme.control-border;
+    forward-focus: field;
+    accessible-role: spinbox;
+    accessible-label: root.label;
+    accessible-description: root.range-hint;
+    accessible-enabled: true;
+    accessible-value: root.draft;
+    accessible-value-minimum: 1;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-set-value(value) => { root.draft = value; }
+    accessible-action-increment => { root.step(1); }
+    accessible-action-decrement => { root.step(-1); }
+    accessible-action-set-selection-offsets(anchor, focus) => { field.set-selection-offsets(anchor, focus); }
+    TouchArea {
+        scroll-event(event) => {
+            if event.delta-y == 0 { return reject; }
+            root.step(event.delta-y > 0 ? 1 : -1);
+            return accept;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 3px;
+        Rectangle {
+            clip: true; horizontal-stretch: 1;
+            field := TextInput {
+                text <=> root.draft;
+                vertical-alignment: center;
+                color: Theme.ink;
+                selection-background-color: Theme.primary;
+                selection-foreground-color: Theme.primary-ink;
+                accessible-role: none;
+                key-pressed(event) => {
+                    if event.text == Key.UpArrow { root.step(1); return accept; }
+                    if event.text == Key.DownArrow { root.step(-1); return accept; }
+                    return reject;
+                }
+            }
+        }
+        for delta in [1, -1] : Rectangle {
+            width: 28px; height: 28px; y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: hit.has-hover ? Theme.hover : transparent;
+            Image {
+                source: delta > 0 ? @image-url("../assets/chevron_up.svg") : @image-url("../assets/chevron.svg");
+                width: 16px; height: 16px;
+                colorize: hit.enabled ? Theme.ink : Theme.disabled;
+            }
+            hit := TouchArea {
+                enabled: root.valid && (delta > 0 ? root.value < root.maximum : root.value > 1);
+                mouse-cursor: pointer;
+                clicked => { root.step(delta); field.focus(); }
+            }
+        }
+    }
+}
 
 component TimeSetting inherits Rectangle {
     in property <string> label;
     in property <string> hint;
     in property <string> detail;
     in property <bool> paused;
+    in property <length> panel-bottom;
     in property <int> value;
     in property <int> maximum: 1440;
     in property <string> unit: @tr("分钟");
     in property <[string]> options;
     in property <int> selection;
-    private property <int> draft;
+    private property <string> draft;
     private property <bool> animate-details;
     out property <string> display-value: time-menu.display-value;
     callback choose(int);
-    callback apply-value(int);
+    callback apply-value(int) -> bool;
     callback resume();
     height: 48px;
     public function show-details() { root.open-details(false); }
@@ -29,27 +110,27 @@ component TimeSetting inherits Rectangle {
     HorizontalLayout {
         padding-left: 14px; padding-right: 14px; spacing: 10px;
         Rectangle {
-            horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; height: 48px;
-            Text { width: parent.width; y: root.paused ? 7px : 0px; height: root.paused ? 20px : 48px; text: root.label; color: Theme.ink; font-size: 13px; vertical-alignment: center; }
+            horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; height: root.height;
+            Text {
+                width: parent.width; y: root.paused ? max(0px, root.height - 41px) : 0px;
+                height: root.paused ? 20px : root.height;
+                text: root.label; color: Theme.ink; font-size: 13px; vertical-alignment: center;
+            }
             if root.paused : HorizontalLayout {
-                y: 28px; width: parent.width; height: 20px; spacing: 6px;
+                y: root.height - 20px; width: parent.width; height: 20px; spacing: 6px;
                 Text { text: root.detail; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
-                Rectangle {
-                    width: 50px; height: 20px;
-                    accessible-role: button; accessible-label: @tr("恢复");
-                    accessible-action-default => { root.resume(); }
-                    forward-focus: resume-focus;
-                    Text { text: @tr("恢复"); color: Theme.ink; font-size: 11px; vertical-alignment: center; }
-                    resume-focus := FocusScope { width: 0px; key-pressed(event) => { if event.text == Key.Space || event.text == Key.Return { root.resume(); return accept; } return reject; } }
-                    if resume-focus.has-focus : Rectangle { y: parent.height - 1px; width: 18px; height: 1px; background: Theme.focus; }
-                    TouchArea { mouse-cursor: pointer; clicked => { root.resume(); } }
+                TextLink {
+                    width: 52px; height: 20px;
+                    label: @tr("恢复"); font-size: 11px; ink: Theme.focus;
+                    activated => { root.resume(); }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
             }
         }
         Rectangle {
-            width: 164px; height: 48px;
+            width: 164px; height: root.height;
             time-menu := SelectionMenu {
+                height: min(36px, root.height - 6px);
                 y: (parent.height - self.height) / 2;
                 options: root.options; selection: root.selection;
                 label: root.label;
@@ -57,7 +138,7 @@ component TimeSetting inherits Rectangle {
             }
         }
         Rectangle {
-            width: 36px; height: 48px;
+            width: 36px; height: root.height;
             IconButton {
                 y: (parent.height - self.height) / 2;
                 glyph: @image-url("../assets/adjustments.svg");
@@ -70,9 +151,11 @@ component TimeSetting inherits Rectangle {
     if root.hint != "" : Tooltip { text: @markdown("\{root.hint}"); }
     details := PopupWindow {
         x: max(0px, root.width - self.width - 14px);
-        y: root.height + 6px;
+        y: root.absolute-position.y > self.height + 6px
+            && root.absolute-position.y + root.height + 6px + self.height > root.panel-bottom
+            ? -self.height - 6px : root.height + 6px;
         width: 272px;
-        height: root.hint == "" ? 124px : 160px;
+        height: 160px;
         close-policy: close-on-click-outside;
         forward-focus: precise-input;
         opening := EntranceMotion { play-on-init: root.animate-details; }
@@ -80,10 +163,17 @@ component TimeSetting inherits Rectangle {
             opacity: opening.alpha;
             background: Theme.soft; border-radius: 12px;
             border-width: 1px; border-color: Theme.border;
-            FocusScope {
+            actions := FocusScope {
+                private property <bool> save-failed;
+                function apply() {
+                    if !precise-input.valid { precise-input.focus(); return; }
+                    if root.apply-value(precise-input.value) { details.close(); }
+                    else { self.save-failed = true; precise-input.focus(); }
+                }
                 capture-key-pressed(event) => {
+                    if event.repeat && (event.text == Key.Return || event.text == Key.Escape) { return accept; }
                     if event.text == Key.Escape { details.close(); return accept; }
-                    if event.text == Key.Return { root.apply-value(root.draft); details.close(); return accept; }
+                    if event.text == Key.Return && precise-input.has-focus { self.apply(); return accept; }
                     return reject;
                 }
                 VerticalLayout {
@@ -95,11 +185,25 @@ component TimeSetting inherits Rectangle {
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        precise-input := SpinBox { minimum: 1; maximum: root.maximum; value <=> root.draft; height: 36px; accessible-label: @tr("精细时间"); }
+                        precise-input := TimeInput {
+                            label: root.label + " (" + root.unit + ")";
+                            maximum: root.maximum; draft <=> root.draft;
+                            changed draft => { actions.save-failed = false; }
+                        }
                         Text { text: root.unit; color: Theme.muted; vertical-alignment: center; }
-                        IconButton { glyph: @image-url("../assets/check_mark.svg"); label: @tr("应用时间"); borderless: true; activated => { root.apply-value(root.draft); details.close(); } }
+                        IconButton {
+                            glyph: @image-url("../assets/check_mark.svg"); label: @tr("应用时间"); borderless: true;
+                            enabled: precise-input.valid;
+                            activated => { actions.apply(); }
+                        }
                     }
-                    if root.hint != "" : Text { text: root.hint; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    Text {
+                        text: actions.save-failed ? @tr("时间未保存，按 Enter 重试。")
+                            : precise-input.valid && root.hint != "" ? root.hint : precise-input.range-hint;
+                        color: precise-input.valid && !actions.save-failed ? Theme.muted : Theme.wrong-ink;
+                        font-size: 11px; wrap: word-wrap;
+                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                    }
                 }
             }
         }
@@ -158,14 +262,15 @@ export component SettingsPage inherits Rectangle {
     callback choose-feedback(int);
     callback choose-knowledge-duration(int);
     callback choose-pause(int);
-    callback set-interval(int);
-    callback set-feedback(int);
-    callback set-knowledge-duration(int);
-    callback set-pause(int);
+    callback set-interval(int) -> bool;
+    callback set-feedback(int) -> bool;
+    callback set-knowledge-duration(int) -> bool;
+    callback set-pause(int) -> bool;
     callback set-autostart(bool);
     callback set-quiet-enabled(bool);
     callback set-quiet-range(string, string);
     callback edit-quiet-range(string, string);
+    callback discard-quiet-range();
     callback set-corner(int);
     callback set-card-locked(bool);
     callback reset-card-size();
@@ -179,11 +284,16 @@ export component SettingsPage inherits Rectangle {
     in-out property <int> section: 0;
     private property <int> section-focus-request;
     private property <length> incoming-offset;
+    // Fit the expanded schedule at minimum height without hiding the interval.
+    private property <bool> compact-times: root.quiet-hours-enabled && settings-scroll.visible-height < 384px;
+    private property <length> time-height: root.compact-times ? 38px : 48px;
+    private property <length> panel-bottom: root.absolute-position.y + root.height;
     function select-section(index: int, animated: bool) {
         if root.section == index { return; }
         root.incoming-offset = index > root.section ? 8px : -8px;
         content-entrance.play(animated);
         root.section = index;
+        settings-scroll.content-y = 0px;
     }
     public function reveal(animated: bool) {
         root.incoming-offset = 0px;
@@ -193,6 +303,25 @@ export component SettingsPage inherits Rectangle {
         root.reveal(false);
         root.section = 0;
         pause-setting.show-details();
+    }
+    function reveal-last-row() {
+        settings-scroll.content-y = min(0px, settings-scroll.visible-height - settings-scroll.content-height);
+    }
+    public function focus-quiet-range(end: bool) {
+        root.reveal-last-row();
+        if end { quiet-end-field.focus(); quiet-end-field.select-all(); }
+        else { quiet-start-field.focus(); quiet-start-field.select-all(); }
+    }
+    public function resume-quiet-range() {
+        root.reveal-last-row();
+        if quiet-range.last-end { quiet-end-field.focus(); }
+        else { quiet-start-field.focus(); }
+    }
+    changed quiet-hours-enabled => {
+        if root.visible && root.section == 0 && root.quiet-hours-enabled { root.reveal-last-row(); }
+    }
+    changed quiet-time-dirty => {
+        if root.visible && root.section == 0 && root.quiet-time-dirty { root.reveal-last-row(); }
     }
     changed visible => { if !root.visible { root.reveal(false); } }
     background: transparent;
@@ -234,46 +363,130 @@ export component SettingsPage inherits Rectangle {
                 x: root.incoming-offset * content-entrance.remaining;
                 spacing: 0px; alignment: start;
                 Rectangle {
-                    visible: root.section == 0; height: self.visible ? 188px : 0px;
-                    interval-setting := TimeSetting { y: 0px; width: parent.width; label: @tr("出题间隔"); value: root.interval-minutes; options: root.interval-options; selection: root.interval-selection; choose(index) => { root.choose-interval(index); } apply-value(value) => { root.set-interval(value); } }
-                    feedback-setting := TimeSetting { y: 48px; width: parent.width; label: @tr("答对后停留"); value: root.feedback-seconds; options: root.feedback-options; selection: root.feedback-selection; maximum: 60; unit: @tr("秒"); hint: @tr("答对后开始计时，随后自动收起"); choose(index) => { root.choose-feedback(index); } apply-value(value) => { root.set-feedback(value); } }
-                    knowledge-setting := TimeSetting { y: 96px; width: parent.width; label: @tr("知识展示停留"); value: root.knowledge-seconds; options: root.knowledge-options; selection: root.knowledge-selection; maximum: 60; unit: @tr("秒"); hint: @tr("展示答案后开始计时，随后自动收起"); choose(index) => { root.choose-knowledge-duration(index); } apply-value(value) => { root.set-knowledge-duration(value); } }
-                    Text { x: 14px; y: 152px; width: parent.width - 28px; text: @tr("答错后可点击收起图标或按 Enter"); color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    visible: root.section == 0;
+                    height: self.visible ? 3 * root.time-height + (root.compact-times ? 24px : 44px) : 0px;
+                    interval-setting := TimeSetting {
+                        y: 0px; width: parent.width; height: root.time-height; panel-bottom: root.panel-bottom;
+                        label: @tr("出题间隔");
+                        value: root.interval-minutes; options: root.interval-options; selection: root.interval-selection;
+                        choose(index) => { root.choose-interval(index); }
+                        apply-value(value) => { return root.set-interval(value); }
+                    }
+                    feedback-setting := TimeSetting {
+                        y: root.time-height; width: parent.width; height: root.time-height; panel-bottom: root.panel-bottom;
+                        label: @tr("答对后停留");
+                        value: root.feedback-seconds; options: root.feedback-options; selection: root.feedback-selection;
+                        maximum: 60; unit: @tr("秒"); hint: @tr("答对后开始计时，随后自动收起");
+                        choose(index) => { root.choose-feedback(index); }
+                        apply-value(value) => { return root.set-feedback(value); }
+                    }
+                    knowledge-setting := TimeSetting {
+                        y: 2 * root.time-height; width: parent.width; height: root.time-height; panel-bottom: root.panel-bottom;
+                        label: @tr("知识展示停留");
+                        value: root.knowledge-seconds; options: root.knowledge-options; selection: root.knowledge-selection;
+                        maximum: 60; unit: @tr("秒"); hint: @tr("展示答案后开始计时，随后自动收起");
+                        choose(index) => { root.choose-knowledge-duration(index); }
+                        apply-value(value) => { return root.set-knowledge-duration(value); }
+                    }
+                    Text {
+                        x: 14px; y: 3 * root.time-height + (root.compact-times ? 4px : 8px);
+                        width: parent.width - 28px; text: @tr("答错后可点击收起图标或按 Enter");
+                        color: Theme.muted; font-size: 11px; wrap: word-wrap;
+                    }
                 }
                 Rectangle { visible: root.section == 0; height: self.visible ? 1px : 0px; background: Theme.soft-border; }
                 Rectangle {
-                    visible: root.section == 0; height: self.visible ? 48px : 0px;
-                    pause-setting := TimeSetting { width: parent.width; label: @tr("暂停"); value: root.pause-minutes > 0 ? root.pause-minutes : 180; options: root.pause-options; selection: root.pause-selection; paused: root.pause-minutes != 0; detail: root.pause-detail; choose(index) => { root.choose-pause(index); } apply-value(value) => { root.set-pause(value); } resume => { root.set-pause(0); } }
+                    visible: root.section == 0; height: self.visible ? root.time-height : 0px;
+                    pause-setting := TimeSetting {
+                        width: parent.width; height: root.time-height; panel-bottom: root.panel-bottom;
+                        label: @tr("暂停");
+                        value: root.pause-minutes > 0 ? root.pause-minutes : 180;
+                        options: root.pause-options; selection: root.pause-selection;
+                        paused: root.pause-minutes != 0; detail: root.pause-detail;
+                        choose(index) => { root.choose-pause(index); }
+                        apply-value(value) => { return root.set-pause(value); }
+                        resume => { root.set-pause(0); }
+                    }
                 }
                 Rectangle {
                     visible: root.section == 0;
-                    height: self.visible ? (root.quiet-hours-enabled ? 120px : 48px) : 0px;
-                    SettingsCheck { x: 14px; y: 6px; width: parent.width - 28px; text: @tr("每日免打扰"); checked: root.quiet-hours-enabled; checkbox-right: true; toggled(enabled) => { root.set-quiet-enabled(enabled); } }
-                    if root.quiet-hours-enabled : HorizontalLayout {
-                        x: 14px; y: 52px; width: parent.width - 28px; height: 36px; spacing: 10px;
-                        LineEdit {
-                            text <=> root.quiet-start; accessible-label: @tr("免打扰开始时间");
-                            edited(value) => { root.edit-quiet-range(value, root.quiet-end); }
-                            accepted(value) => { root.set-quiet-range(value, root.quiet-end); }
-                            changed has-focus => {
-                                if !self.has-focus && root.quiet-time-dirty { root.set-quiet-range(self.text, root.quiet-end); }
-                            }
-                        }
-                        Text { text: "—"; color: Theme.muted; vertical-alignment: center; }
-                        LineEdit {
-                            text <=> root.quiet-end; accessible-label: @tr("免打扰结束时间");
-                            edited(value) => { root.edit-quiet-range(root.quiet-start, value); }
-                            accepted(value) => { root.set-quiet-range(root.quiet-start, value); }
-                            changed has-focus => {
-                                if !self.has-focus && root.quiet-time-dirty { root.set-quiet-range(root.quiet-start, self.text); }
-                            }
-                        }
+                    height: self.visible ? root.time-height + (root.quiet-hours-enabled
+                        ? (root.compact-times ? 58px : 74px) + (root.quiet-time-dirty ? 20px : 0px) : 0px) : 0px;
+                    SettingsCheck {
+                        x: 14px; y: (root.time-height - self.height) / 2; width: parent.width - 28px;
+                        text: @tr("每日免打扰"); checked: root.quiet-hours-enabled; checkbox-right: true;
+                        toggled(enabled) => { root.set-quiet-enabled(enabled); }
                     }
-                    if root.quiet-hours-enabled : Text {
-                        x: 14px; y: 92px; width: parent.width - 28px; height: 28px;
-                        text: root.quiet-time-error; color: Theme.wrong-ink; font-size: 11px; overflow: elide;
-                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
-                        if root.quiet-time-error != "" : Tooltip { text: @markdown("\{root.quiet-time-error}"); }
+                    quiet-range := FocusScope {
+                        visible: root.quiet-hours-enabled;
+                        x: 14px; y: root.time-height + (root.compact-times ? 0px : 4px);
+                        width: parent.width - 28px; height: max(0px, parent.height - self.y);
+                        focus-on-click: false; focus-on-tab-navigation: false;
+                        private property <bool> last-end;
+                        // Retry failed writes explicitly. Moving focus to Revert must not
+                        // save a rejected draft if another process just unlocked the file.
+                        function field-focus(focused: bool, end: bool) {
+                            if focused {
+                                self.last-end = end;
+                                root.reveal-last-row();
+                            } else if root.quiet-time-dirty && root.quiet-time-error == "" {
+                                root.set-quiet-range(root.quiet-start, root.quiet-end);
+                            }
+                        }
+                        function revert() {
+                            root.discard-quiet-range();
+                            root.focus-quiet-range(self.last-end);
+                        }
+                        capture-key-pressed(event) => {
+                            if event.repeat && (event.text == Key.Return || event.text == Key.Escape) { return accept; }
+                            if event.text == Key.Escape && root.quiet-time-dirty {
+                                self.revert();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        time-fields := HorizontalLayout {
+                            y: 0px; width: parent.width; height: root.compact-times ? 32px : 36px; spacing: 10px;
+                            quiet-start-field := LineEdit {
+                                text <=> root.quiet-start; accessible-label: @tr("免打扰开始时间");
+                                placeholder-text: "HH:mm";
+                                edited(value) => { root.edit-quiet-range(value, root.quiet-end); }
+                                accepted(value) => { root.set-quiet-range(value, root.quiet-end); }
+                                changed has-focus => { quiet-range.field-focus(self.has-focus, false); }
+                            }
+                            Text { text: "—"; color: Theme.muted; vertical-alignment: center; }
+                            quiet-end-field := LineEdit {
+                                text <=> root.quiet-end; accessible-label: @tr("免打扰结束时间");
+                                placeholder-text: "HH:mm";
+                                edited(value) => { root.edit-quiet-range(root.quiet-start, value); }
+                                accepted(value) => { root.set-quiet-range(root.quiet-start, value); }
+                                changed has-focus => { quiet-range.field-focus(self.has-focus, true); }
+                            }
+                        }
+                        schedule := HorizontalLayout {
+                            y: time-fields.height + (root.compact-times ? 0px : 2px);
+                            width: parent.width; height: root.compact-times ? 24px : 30px; spacing: 8px;
+                            Text {
+                                text: root.quiet-time-dirty ? @tr("仍按 {} 暂停提醒", root.quiet-summary)
+                                    : @tr("每天 {} 暂停提醒", root.quiet-summary);
+                                font-size: 11px; color: Theme.muted; vertical-alignment: center;
+                                horizontal-stretch: 1; overflow: elide;
+                                accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                            }
+                            if root.quiet-time-dirty : TextLink {
+                                label: @tr("还原 (Esc)"); font-size: 12px; width: 88px; height: schedule.height;
+                                centered: true; ink: Theme.focus;
+                                activated => { quiet-range.revert(); }
+                            }
+                        }
+                        if root.quiet-time-dirty : Text {
+                            y: schedule.y + schedule.height; width: parent.width; height: 20px;
+                            text: root.quiet-time-error == "" ? @tr("请输入 HH:mm 格式的时间。") : root.quiet-time-error;
+                            color: root.quiet-time-error == "" ? Theme.muted : Theme.wrong-ink;
+                            font-size: 11px; overflow: elide;
+                            accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                            if root.quiet-time-error != "" : Tooltip { text: @markdown("\{root.quiet-time-error}"); }
+                        }
                     }
                 }
                 Rectangle {
@@ -372,10 +585,23 @@ export component SettingsPage inherits Rectangle {
                     Text { x: 14px; y: 46px; width: parent.width - 28px; text: @tr("每天检查，断网后自动补查一次"); color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                 }
                 Rectangle {
-                    visible: root.section == 2; height: self.visible ? (root.autostart-error == "" ? 72px : 104px) : 0px;
-                    SettingsCheck { x: 14px; y: 6px; width: parent.width - 28px; text: @tr("开机自启"); checked: root.autostart-enabled; enabled: root.autostart-available; checkbox-right: true; toggled(enabled) => { root.set-autostart(enabled); } }
-                    Text { x: 14px; y: 46px; width: parent.width - 28px; text: @tr("登录后直接进入托盘"); color: Theme.muted; font-size: 11px; wrap: word-wrap; }
-                    if root.autostart-error != "" : Text { x: 14px; y: 72px; width: parent.width - 28px; text: root.autostart-error; color: Theme.wrong-ink; font-size: 11px; wrap: word-wrap; }
+                    visible: root.section == 2;
+                    height: self.visible ? max(72px, 56px + autostart-hint.preferred-height) : 0px;
+                    SettingsCheck {
+                        x: 14px; y: 6px; width: parent.width - 28px; text: @tr("开机自启");
+                        checked: root.autostart-enabled; enabled: root.autostart-available; checkbox-right: true;
+                        toggled(enabled) => {
+                            root.set-autostart(enabled);
+                            if root.autostart-error != "" { root.reveal-last-row(); }
+                        }
+                    }
+                    autostart-hint := Text {
+                        x: 14px; y: 46px; width: parent.width - 28px; height: self.preferred-height;
+                        text: root.autostart-error == "" ? @tr("登录后直接进入托盘") : root.autostart-error;
+                        color: root.autostart-error == "" ? Theme.muted : Theme.wrong-ink;
+                        font-size: 11px; wrap: word-wrap;
+                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                    }
                 }
             }
         }

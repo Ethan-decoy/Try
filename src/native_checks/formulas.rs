@@ -107,10 +107,7 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                     main.invoke_set_editor_answer_mode(2);
                     assert_eq!(main.get_editor_answer_mode(), 0);
                     assert!(ui.get_open());
-                    assert_eq!(
-                        app.math_fields.borrow()[1].content().unwrap().1,
-                        r"\frac{1}{2}"
-                    );
+                    assert_eq!(app.editor_fields()[1].content().unwrap().1, r"\frac{1}{2}");
                     snapshot(
                         main.window(),
                         checks.output.join("authoring_incomplete.png"),
@@ -127,7 +124,7 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                     assert!(!ui.get_open());
                     assert!(app.structured_math.borrow().is_none());
                     assert!(
-                        app.math_fields.borrow()[1]
+                        app.editor_fields()[1]
                             .content()
                             .unwrap()
                             .1
@@ -137,9 +134,9 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                 3 => {
                     let main = main_window(app);
                     main.invoke_undo_math(false);
-                    assert_eq!(app.math_fields.borrow()[1].root.plain(), "1/2");
+                    assert_eq!(app.editor_fields()[1].root.plain(), "1/2");
                     main.invoke_undo_math(true);
-                    assert_eq!(app.math_fields.borrow()[1].root.plain(), "2/3");
+                    assert_eq!(app.editor_fields()[1].root.plain(), "2/3");
                     main.invoke_save_editor();
                     assert!(!main.get_editor_visible(), "{}", main.get_editor_error());
                     let saved = app.store.load().unwrap();
@@ -161,7 +158,7 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                     key(main.window(), "9".into());
                     key(main.window(), Key::Escape.into());
                     assert!(!ui.get_open());
-                    assert_eq!(app.math_fields.borrow()[1].root.plain(), "2/3");
+                    assert_eq!(app.editor_fields()[1].root.plain(), "2/3");
                     main.invoke_cancel_editor();
                     app.show_practice().unwrap();
                 }
@@ -313,7 +310,7 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                     key(card.window(), Key::Return.into());
                     assert!(!ui.get_error().is_empty());
                     assert_eq!(card.get_feedback(), 0);
-                    assert!(!app.practice.borrow().as_ref().unwrap().answered);
+                    assert!(!app.practice.borrow().as_ref().unwrap().answered());
                     snapshot(card.window(), checks.output.join("practice_incomplete.png"));
                     let draft = ui.get_formula().accessible_text;
                     let error = ui.get_error();
@@ -401,7 +398,9 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                     ui.invoke_keypad("key:clear".into(), false);
                     card.global::<crate::MathInputState>()
                         .invoke_committed("2/3".into());
-                    app.library.borrow_mut().settings.appearance = Appearance::Light;
+                    change_profile(app, |library| {
+                        library.settings.appearance = Appearance::Light
+                    });
                     app.sync_appearance();
                 }
                 12 => {
@@ -467,7 +466,9 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                     );
                     assert!(!card.global::<crate::MathInputState>().get_open());
                     assert!(!card.global::<crate::MathInputState>().get_keypad_expanded());
-                    app.library.borrow_mut().settings.appearance = Appearance::Dark;
+                    change_profile(app, |library| {
+                        library.settings.appearance = Appearance::Dark
+                    });
                     app.sync_appearance();
                     app.show_practice().unwrap();
                     let card = practice_window(app);
@@ -525,7 +526,9 @@ fn structured_math_phase(checks: Rc<AnswerChecks>, bottom: Rc<Cell<i32>>, phase:
                 }
                 47 => {
                     let card = practice_window(app);
-                    app.library.borrow_mut().settings.appearance = Appearance::Light;
+                    change_profile(app, |library| {
+                        library.settings.appearance = Appearance::Light
+                    });
                     app.sync_appearance();
                     card.global::<crate::MathInputState>()
                         .invoke_choose_category(0);
@@ -677,7 +680,7 @@ fn formula_editing_phase(checks: Rc<AnswerChecks>, phase: u8) {
                 2 => {
                     let main = main_window(app);
                     assert_eq!(
-                        app.math_fields.borrow()[0].text_selection(),
+                        app.editor_fields()[0].text_selection(),
                         TextSelection {
                             anchor: 2,
                             focus: 2
@@ -692,7 +695,7 @@ fn formula_editing_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     main.window().dispatch_event(WindowEvent::KeyReleased {
                         text: Key::Shift.into(),
                     });
-                    let range = app.math_fields.borrow()[0].text_selection();
+                    let range = app.editor_fields()[0].text_selection();
                     assert_eq!(
                         (range.anchor.min(range.focus), range.anchor.max(range.focus)),
                         (3, 5)
@@ -1123,12 +1126,11 @@ fn inline_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     modified_key(card.window(), Key::Control, "y".into());
                     assert_eq!(card.get_answer_text(), "犹豫");
                     app.close_practice();
-                    {
-                        let mut library = app.library.borrow_mut();
+                    change_profile(app, |library| {
                         let question = &mut library.packs[0].cards[2];
                         question.answer = "√3/2".into();
                         question.answer_latex = Some(r"\frac{\sqrt{3}}{2}".into());
-                    }
+                    });
                     app.show_practice().unwrap();
                     let formula_card = practice_window(app);
                     assert!(formula_card.global::<crate::MathInputState>().get_open());
@@ -1192,13 +1194,12 @@ fn inline_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     assert!(card.get_input_preview().formula_width > 0.0);
                     snapshot(card.window(), checks.output.join("inline_correct.png"));
                     app.close_practice();
-                    {
-                        let mut library = app.library.borrow_mut();
+                    change_profile(app, |library| {
                         let question = &mut library.packs[0].cards[2];
                         question.answer = "C++".into();
                         question.answer_latex = None;
                         question.aliases.clear();
-                    }
+                    });
                     app.show_practice().unwrap();
                 }
                 7 => key(card.window(), "C++".into()),
@@ -1209,11 +1210,10 @@ fn inline_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     assert_eq!(card.get_feedback(), 1);
                     snapshot(card.window(), checks.output.join("plain_cpp.png"));
                     app.close_practice();
-                    {
-                        let mut library = app.library.borrow_mut();
+                    change_profile(app, |library| {
                         library.packs[0].cards[2].answer = "&mut T".into();
                         library.settings.appearance = Appearance::Light;
-                    }
+                    });
                     app.show_practice().unwrap();
                 }
                 9 => key(card.window(), "&mut T".into()),
@@ -1224,12 +1224,11 @@ fn inline_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     key(card.window(), Key::Return.into());
                     assert_eq!(card.get_feedback(), 1);
                     app.close_practice();
-                    {
-                        let mut library = app.library.borrow_mut();
+                    change_profile(app, |library| {
                         let question = &mut library.packs[0].cards[2];
                         question.answer = "p^n*q^n".into();
                         question.answer_latex = Some(r"p^{n}\cdot q^{n}".into());
-                    }
+                    });
                     app.show_practice().unwrap();
                 }
                 11 => {
@@ -1290,11 +1289,10 @@ fn inline_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         "typing from the empty formula answer must retain exponent scope; phase={phase}"
                     );
                     app.close_practice();
-                    {
-                        let mut library = app.library.borrow_mut();
+                    change_profile(app, |library| {
                         library.packs[0].cards[2].answer = "p^n+m".into();
                         library.packs[0].cards[2].answer_latex = None;
-                    }
+                    });
                     app.show_practice().unwrap();
                 }
                 19 => {
@@ -1413,7 +1411,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                 1 => {
                     snapshot(main.window(), checks.output.join("formula_editor.png"));
                     let paths = app.math_paths.borrow();
-                    let fields = app.math_fields.borrow();
+                    let fields = app.editor_fields();
                     let index = paths
                         .iter()
                         .position(|path| {
@@ -1451,7 +1449,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                 }
                 2 => {
                     assert!(main.get_math_error().is_empty());
-                    let fields = app.math_fields.borrow();
+                    let fields = app.editor_fields();
                     assert_eq!(fields[0].selected().value, "3");
                     drop(fields);
                     main.invoke_undo_math(false);
@@ -1665,13 +1663,13 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         main.window(),
                         slint::LogicalPosition::new(top.x + 113.0, top.y + 60.0),
                     );
-                    assert_eq!(app.math_fields.borrow()[0].selection, vec![1, 0, 1]);
+                    assert_eq!(app.editor_fields()[0].selection, vec![1, 0, 1]);
                     key(main.window(), "2".into());
                 }
                 10 => {
                     assert!(app.flush_math());
                     assert_eq!(
-                        app.math_fields.borrow()[0].selected().value,
+                        app.editor_fields()[0].selected().value,
                         "2",
                         "Template selection returns keyboard focus to its slot"
                     );
@@ -1680,7 +1678,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                 }
                 11 => {
                     assert!(app.flush_math());
-                    assert_eq!(app.math_fields.borrow()[0].selected().value, "8");
+                    assert_eq!(app.editor_fields()[0].selected().value, "8");
                     snapshot(main.window(), checks.output.join("log_generator.png"));
                     main.invoke_save_editor();
                     assert!(!main.get_editor_visible(), "{}", main.get_editor_error());
@@ -1708,7 +1706,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     snapshot(main.window(), checks.output.join("symbol_palette.png"));
                     key(main.window(), Key::Escape.into());
                     assert_eq!(
-                        app.math_fields.borrow()[1].selected(),
+                        app.editor_fields()[1].selected(),
                         &r#try::math_editor::Node::blank()
                     );
                     let top = math_toolbar(&main);
@@ -1740,7 +1738,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         .borrow()
                         .iter()
                         .find(|path| {
-                            app.math_fields.borrow()[0]
+                            app.editor_fields()[0]
                                 .root
                                 .at(path)
                                 .is_some_and(|node| node.value == "8")
@@ -1762,7 +1760,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         .borrow()
                         .iter()
                         .find(|path| {
-                            app.math_fields.borrow()[0]
+                            app.editor_fields()[0]
                                 .root
                                 .at(path)
                                 .is_some_and(|node| node.value == "8")
@@ -1773,7 +1771,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     assert!(
                         !main.get_math_text_mode(),
                         "Clicking slot {path:?} selected {:?}; canvas = ({}, {}), scale = {}",
-                        app.math_fields.borrow()[0].selection,
+                        app.editor_fields()[0].selection,
                         main.get_math_canvas_left(),
                         main.get_math_canvas_top(),
                         main.get_math_canvas_scale()
@@ -1783,7 +1781,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     snapshot(main.window(), checks.output.join("generator_compact.png"));
                     main.invoke_cancel_editor();
                     app.close_main();
-                    assert!(app.math_fields.borrow().is_empty());
+                    assert!(app.editor_fields().is_empty());
                     assert!(app.math_paths.borrow().is_empty());
                     checks.finished.set(true);
                     println!(

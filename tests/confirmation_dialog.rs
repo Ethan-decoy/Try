@@ -347,6 +347,44 @@ fn centered_deletion_guards_and_available_update_badge() {
     );
     assert!(window.get_card_cancel_focused());
     save_preview("delete_confirmation_light_small", &small);
+    // A long prompt must not push a failed save out of sight. Check the
+    // message area only, excluding the destructive button and panel border.
+    let error_visible = |pixels: &SharedPixelBuffer<Rgb8Pixel>| {
+        let left = window.get_card_dialog_left() as usize + 20;
+        let top = window.get_card_dialog_top() as usize + 48;
+        let width = window.get_card_dialog_width() as usize - 40;
+        let height = window.get_card_dialog_height() as usize - 112;
+        pixels
+            .as_slice()
+            .chunks_exact(pixels.width() as usize)
+            .skip(top)
+            .take(height)
+            .any(|row| {
+                row[left..left + width]
+                    .iter()
+                    .any(|p| p.r.saturating_sub(p.g) > 60)
+            })
+    };
+    assert!(error_visible(&small));
+    key(&window, &adapter, Key::PageDown);
+    assert!(!error_visible(&paint(&adapter)));
+    key(&window, &adapter, Key::Home);
+    assert!(error_visible(&paint(&adapter)));
+    key(&window, &adapter, Key::End);
+    assert!(!error_visible(&paint(&adapter)));
+    window.set_message("保存失败，请检查文件是否被占用。".into());
+    paint(&adapter);
+    assert!(error_visible(&paint(&adapter)));
+    assert!(window.get_card_cancel_focused());
+    // A repeated write failure may have exactly the same message.
+    let retried = Rc::new(Cell::new(false));
+    let flag = retried.clone();
+    window.on_confirm_card_delete(move || flag.set(true));
+    key(&window, &adapter, Key::End);
+    key(&window, &adapter, Key::Tab);
+    key(&window, &adapter, Key::Return);
+    assert!(retried.get());
+    assert!(error_visible(&paint(&adapter)));
     key(&window, &adapter, Key::Escape);
     assert!(!window.get_card_delete_pending());
 }

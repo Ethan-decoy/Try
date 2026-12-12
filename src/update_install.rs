@@ -1,13 +1,18 @@
 //! One-shot update helper, transactional replacement and startup acknowledgement.
 //! The helper is a temporary copy of Try; no extra program ships with a release.
+mod recovery;
+pub use recovery::verify_startup;
+
 use crate::knowledge::AppResult;
-use crate::storage::{Store, write_atomic};
+use crate::storage::{PROFILE_FILES, Store, read_bounded, write_atomic};
 use crate::tr;
 use crate::update_check::Release;
 use crate::updater::{
     PackageKind, PreparedUpdate, digest_file, executable_permissions, payload_executable,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -15,12 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const PROFILE_FILES: [&str; 3] = [
-    "state.json",
-    "learning_state.json",
-    "update_check_state.json",
-];
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const PROFILE_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -270,16 +271,28 @@ fn run_helper(path: &Path) -> AppResult<()> {
         return Err("update_handoff_cancelled".into());
     }
     parent.wait()?;
-    let result = apply_and_start(&mut job, &root);
+    let mut failure = FailureAction::Report;
+    let result = apply_and_start(&mut job, &root, &mut failure);
     if let Err(error) = &result {
         // Once acknowledged, this helper is responsible for a visible recovery.
         let _ = write_atomic(&root.join("failure.txt"), error.as_bytes());
-        if !root.join("previous").exists() && !root.join("rolled_back").exists() {
-            let _ = start_application(&job, &root, false);
-        } else if root.join("previous").exists() {
+        if failure == FailureAction::RestartUnchanged
+            && recovery::require_idle(&job.data).is_ok()
+            && digest_file(&payload_executable(job.kind, &job.target)).as_ref()
+                == Ok(&job.old_sha256)
+            && start_application(&job, &root, false).is_ok()
+        {
+            failure = FailureAction::Handled;
+        }
+        if failure != FailureAction::Handled {
+            let description = if root.join("previous").exists() {
+                tr!("旧程序和数据备份保留在：{path}", path = root.display())
+            } else {
+                format!("{error}\n{}", root.display())
+            };
             rfd::MessageDialog::new()
                 .set_title(tr!("Try · 更新未完成"))
-                .set_description(tr!("旧程序和数据备份保留在：{path}", path = root.display()))
+                .set_description(description)
                 .set_level(rfd::MessageLevel::Error)
                 .show();
         }
@@ -287,24 +300,75 @@ fn run_helper(path: &Path) -> AppResult<()> {
     result
 }
 
+// Moving 'previous' back consumes it before *any* profile file is restored.
+// Its absence must never be used as permission to launch a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureAction {
+    Report,
+    RestartUnchanged,
+    Handled,
+}
+
+type FileHashes = BTreeMap<String, Option<String>>;
+
+/// Kept beside job.json so the handoff remains readable by older releases.
+#[derive(Deserialize, Serialize)]
+struct Recovery {
+    original: FileHashes,
+    step: RestoreStep,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RestoreStep {
+    Snapshot,
+    Program,
+    Profile { before: FileHashes, verified: usize },
+    Complete,
+}
+
+impl Recovery {
+    fn save(&self, root: &Path) -> AppResult<()> {
+        write_atomic(
+            &root.join("recovery.json"),
+            &serde_json::to_vec(self).map_err(|e| e.to_string())?,
+        )
+    }
+}
+
+fn profile_hash(path: &Path) -> AppResult<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(info) if info.is_file() && info.len() <= PROFILE_LIMIT => digest_file(path).map(Some),
+        Ok(_) => Err("invalid_update_profile".into()),
+    }
+}
+
 fn snapshot(job: &mut Job, root: &Path) -> AppResult<()> {
+    recovery::require_idle(&job.data)?;
     let directory = root.join("profile_backup");
     fs::create_dir(&directory).map_err(|e| e.to_string())?;
+    let mut original = FileHashes::new();
     for name in PROFILE_FILES {
         let source = job.data.join(name);
-        if source.exists() {
-            let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
-            if !metadata.is_file()
-                || metadata.file_type().is_symlink()
-                || metadata.len() > 64 * 1024 * 1024
-            {
-                return Err("invalid_update_profile".into());
+        let hash = profile_hash(&source)?;
+        if hash.is_some() {
+            let backup = directory.join(name);
+            fs::copy(source, &backup).map_err(|e| e.to_string())?;
+            if profile_hash(&backup)? != hash {
+                return Err(format!("update_backup_mismatch: {name}"));
             }
-            fs::copy(source, directory.join(name)).map_err(|e| e.to_string())?;
             job.saved_files.push(name.into());
         }
+        original.insert(name.into(), hash);
     }
-    save_job(job, root)
+    save_job(job, root)?;
+    Recovery {
+        original,
+        step: RestoreStep::Snapshot,
+    }
+    .save(root)
 }
 
 fn replace(job: &Job, root: &Path) -> AppResult<()> {
@@ -321,47 +385,151 @@ fn replace(job: &Job, root: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn restore(job: &Job, root: &Path) -> AppResult<()> {
-    // Never overwrite a profile in use by another process.
+fn restore_program(job: &Job, root: &Path) -> AppResult<()> {
+    let previous = root.join("previous");
+    if previous.try_exists().map_err(|e| e.to_string())? {
+        if digest_file(&payload_executable(job.kind, &previous))? != job.old_sha256 {
+            return Err("update_previous_changed".into());
+        }
+        if job.target.try_exists().map_err(|e| e.to_string())? {
+            let failed = root.join("failed");
+            if failed.try_exists().map_err(|e| e.to_string())?
+                || digest_file(&payload_executable(job.kind, &job.target))? != job.payload_sha256
+            {
+                return Err("update_target_changed".into());
+            }
+            fs::rename(&job.target, failed).map_err(|e| e.to_string())?;
+        }
+        fs::rename(previous, &job.target).map_err(|e| e.to_string())?;
+    }
+    if digest_file(&payload_executable(job.kind, &job.target))? != job.old_sha256 {
+        return Err("update_previous_not_restored".into());
+    }
+    Ok(())
+}
+
+fn restore_files(job: &Job, root: &Path) -> AppResult<()> {
+    if root
+        .join("committed")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("update_already_committed".into());
+    }
+    let mut recovery: Recovery =
+        serde_json::from_slice(&read_bounded(&root.join("recovery.json"), 4096)?)
+            .map_err(|_| "invalid_recovery_manifest")?;
+    if matches!(recovery.step, RestoreStep::Snapshot)
+        && !root
+            .join("previous")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Err("update_previous_missing".into());
+    }
+    let pending = recovery::Pending::protect(job, root, &recovery)?;
+    if matches!(recovery.step, RestoreStep::Snapshot) {
+        recovery.step = RestoreStep::Program;
+        recovery.save(root)?;
+    }
+    restore_program(job, root)?;
+    // Recheck the entire backup before the first profile mutation on every attempt.
+    for name in PROFILE_FILES {
+        let original = recovery
+            .original
+            .get(name)
+            .ok_or("invalid_recovery_manifest")?;
+        let backup = root.join("profile_backup").join(name);
+        if original.is_some() != job.saved_files.iter().any(|s| s == name)
+            || &profile_hash(&backup).map_err(|e| format!("{name}: {e}"))? != original
+        {
+            return Err(format!("update_backup_mismatch: {name}"));
+        }
+    }
+    if matches!(recovery.step, RestoreStep::Program) {
+        let mut before = FileHashes::new();
+        for name in PROFILE_FILES {
+            let hash = profile_hash(&job.data.join(name)).map_err(|e| format!("{name}: {e}"))?;
+            before.insert(name.into(), hash);
+        }
+        recovery.step = RestoreStep::Profile {
+            before,
+            verified: 0,
+        };
+        recovery.save(root)?;
+    }
+    for (index, name) in PROFILE_FILES.into_iter().enumerate() {
+        let original = &recovery.original[name];
+        let destination = job.data.join(name);
+        let current = profile_hash(&destination).map_err(|e| format!("{name}: {e}"))?;
+        let RestoreStep::Profile { before, verified } = &mut recovery.step else {
+            // Never replay a completed recovery over subsequent user edits.
+            if &current != original {
+                return Err(format!("update_profile_changed: {name}"));
+            }
+            continue;
+        };
+        if &current != original {
+            // An interrupted step may be at its original or pre-restore value.
+            // Anything else was written after recovery began.
+            if index < *verified || before.get(name) != Some(&current) {
+                return Err(format!("update_profile_changed: {name}"));
+            }
+            if let Some(expected) = original {
+                let backup = root.join("profile_backup").join(name);
+                let bytes = read_bounded(&backup, PROFILE_LIMIT)?;
+                if format!("{:x}", Sha256::digest(&bytes)) != *expected {
+                    return Err(format!("update_backup_mismatch: {name}"));
+                }
+                write_atomic(&destination, &bytes)?;
+            } else {
+                fs::remove_file(&destination).map_err(|e| format!("{name}: {e}"))?;
+            }
+            if &profile_hash(&destination)? != original {
+                return Err(format!("update_restore_mismatch: {name}"));
+            }
+        }
+        if index >= *verified {
+            *verified = index + 1;
+            recovery.save(root)?;
+        }
+    }
+    recovery.step = RestoreStep::Complete;
+    recovery.save(root)?;
+    if let Some(pending) = pending {
+        pending.clear_if_verified(&job.data)?;
+    }
+    Ok(())
+}
+
+fn restore_with_retry(
+    job: &Job,
+    root: &Path,
+    mut retry: impl FnMut(&str) -> bool,
+) -> AppResult<()> {
+    // Retain the data lock across the recovery prompt and all retries.
     let profile = Store::open(job.data.clone())?;
     crate::diagnostics::record_update(
         &profile,
         log::Level::Info,
         format_args!("event=rollback_started target={}", job.tag),
     );
-    let result = (|| {
-        let previous = root.join("previous");
-        if previous.exists() {
-            if job.target.exists() {
-                fs::rename(&job.target, root.join("failed")).map_err(|e| e.to_string())?;
-            }
-            fs::rename(previous, &job.target).map_err(|e| e.to_string())?;
-        }
-        for name in PROFILE_FILES {
-            let destination = job.data.join(name);
-            if job.saved_files.iter().any(|s| s == name) {
-                let bytes =
-                    fs::read(root.join("profile_backup").join(name)).map_err(|e| e.to_string())?;
-                write_atomic(&destination, &bytes)?;
-            } else if destination.is_file() {
-                fs::remove_file(destination).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
-    })();
-    match &result {
-        Ok(()) => crate::diagnostics::record_update(
-            &profile,
-            log::Level::Info,
-            format_args!("event=rollback_succeeded target={}", job.tag),
-        ),
-        Err(error) => crate::diagnostics::record_update(
+    while let Err(error) = restore_files(job, root) {
+        crate::diagnostics::record_update(
             &profile,
             log::Level::Warn,
             format_args!("event=rollback_failed target={} reason={error}", job.tag),
-        ),
+        );
+        if !retry(&error) {
+            return Err(error);
+        }
     }
-    result
+    crate::diagnostics::record_update(
+        &profile,
+        log::Level::Info,
+        format_args!("event=rollback_succeeded target={}", job.tag),
+    );
+    Ok(())
 }
 
 fn start_application(job: &Job, root: &Path, updated: bool) -> AppResult<Child> {
@@ -419,7 +587,48 @@ fn stop_application(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn apply_and_start(job: &mut Job, root: &Path) -> AppResult<()> {
+fn finish_recovery(
+    job: &Job,
+    root: &Path,
+    failure: &mut FailureAction,
+    mut retry: impl FnMut(&str) -> bool,
+    restart: impl FnOnce() -> AppResult<()>,
+) -> AppResult<()> {
+    *failure = FailureAction::Report;
+    restore_with_retry(job, root, |error| {
+        *failure = FailureAction::Handled;
+        retry(error)
+    })?;
+    *failure = FailureAction::Report;
+    write_atomic(&root.join("rolled_back"), job.nonce.as_bytes())?;
+    restart()?;
+    *failure = FailureAction::Handled;
+    Ok(())
+}
+
+fn rollback(job: &Job, root: &Path, failure: &mut FailureAction) -> AppResult<()> {
+    finish_recovery(
+        job,
+        root,
+        failure,
+        |error| {
+            rfd::MessageDialog::new()
+                .set_title(tr!("Try · 更新未完成"))
+                .set_description(tr!(
+                    "数据恢复尚未完成。请关闭占用文件的程序后重试。备份目录：{path}\n{error}\n是否重试？",
+                    path = root.join("profile_backup").display(),
+                    error = error
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .set_level(rfd::MessageLevel::Error)
+                .show()
+                == rfd::MessageDialogResult::Yes
+        },
+        || start_application(job, root, false).map(|_| ()),
+    )
+}
+
+fn apply_and_start(job: &mut Job, root: &Path, failure: &mut FailureAction) -> AppResult<()> {
     // Multiple data profiles can share one installation. Keep one stable lock
     // file across replacements so their helpers cannot overwrite each other.
     let installation_lock = OpenOptions::new()
@@ -442,6 +651,7 @@ fn apply_and_start(job: &mut Job, root: &Path) -> AppResult<()> {
     }
     {
         let profile = Store::open(job.data.clone())?;
+        *failure = FailureAction::RestartUnchanged;
         crate::diagnostics::record_update(
             &profile,
             log::Level::Info,
@@ -471,14 +681,13 @@ fn apply_and_start(job: &mut Job, root: &Path) -> AppResult<()> {
                 ),
             );
         })?;
+        *failure = FailureAction::Report;
     }
     let mut child = match start_application(job, root, true) {
         Ok(child) => child,
         Err(error) => {
             record_install_failure(&job.data, &job.tag, "startup", &error);
-            restore(job, root)?;
-            start_application(job, root, false)?;
-            write_atomic(&root.join("rolled_back"), job.nonce.as_bytes())?;
+            rollback(job, root, failure)?;
             return Err(error);
         }
     };
@@ -501,9 +710,7 @@ fn apply_and_start(job: &mut Job, root: &Path) -> AppResult<()> {
     if let Err(error) = attempt {
         stop_application(&mut child);
         record_install_failure(&job.data, &job.tag, "startup_confirmation", &error);
-        restore(job, root).map_err(|restore| format!("{error}; rollback={restore}"))?;
-        start_application(job, root, false)?;
-        write_atomic(&root.join("rolled_back"), job.nonce.as_bytes())?;
+        rollback(job, root, failure).map_err(|restore| format!("{error}; rollback={restore}"))?;
         return Err(error);
     }
     Ok(())
@@ -624,6 +831,10 @@ impl Parent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn restore(job: &Job, root: &Path) -> AppResult<()> {
+        restore_with_retry(job, root, |_| false)
+    }
+
     fn fixture(directory: &Path) -> (Job, tempfile::TempDir) {
         let root = tempfile::Builder::new()
             .prefix(".try_update_")
@@ -643,9 +854,9 @@ mod tests {
             data: fs::canonicalize(data).unwrap(),
             parent_pid: 1,
             nonce: "a".repeat(64),
-            payload_sha256: "b".repeat(64),
+            payload_sha256: digest_file(&root.path().join("payload.exe")).unwrap(),
             helper_sha256: "c".repeat(64),
-            old_sha256: "d".repeat(64),
+            old_sha256: digest_file(&directory.join("try.exe")).unwrap(),
             saved_files: vec![],
         };
         (job, root)
@@ -658,6 +869,186 @@ mod tests {
         assert!(replace(&job, root.path()).is_err());
         assert_eq!(fs::read(&job.target).unwrap(), b"old program");
     }
+    #[test]
+    fn interrupted_restore_leaves_a_startup_guard_after_the_helper_exits() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let state = job.data.join("state.json");
+        fs::write(&state, b"original").unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        fs::write(&state, b"pending").unwrap();
+        let cache = job.data.join("update_check_state.json");
+        fs::write(&cache, b"new cache").unwrap();
+        fs::write(root.path().join("profile_backup/state.json"), b"damaged").unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        assert_eq!(fs::read(&job.target).unwrap(), b"old program");
+        let marker = job.data.join(".try_recovery_pending.json");
+        assert!(marker.is_file());
+        let guard = fs::read(&marker).unwrap();
+        let store = Store::open(job.data.clone()).unwrap();
+        let error = verify_startup(&store).unwrap_err();
+        assert!(error.contains("state.json"));
+        assert!(error.contains("update_check_state.json"));
+        assert!(error.contains(root.path().join("profile_backup").to_str().unwrap()));
+        assert_eq!(fs::read(&state).unwrap(), b"pending");
+        assert_eq!(fs::read(&cache).unwrap(), b"new cache");
+        assert_eq!(fs::read(&marker).unwrap(), guard);
+        // A missing state file must not trigger creation of a fresh library.
+        fs::remove_file(&state).unwrap();
+        assert!(verify_startup(&store).and_then(|()| store.load()).is_err());
+        assert!(!state.exists());
+        fs::write(&state, b"original").unwrap();
+        assert!(verify_startup(&store).is_err());
+        fs::remove_file(&cache).unwrap();
+        verify_startup(&store).unwrap();
+        assert!(!marker.exists());
+        fs::write(&state, b"subsequent edits").unwrap();
+        verify_startup(&store).unwrap();
+        assert_eq!(fs::read(&state).unwrap(), b"subsequent edits");
+    }
+
+    #[test]
+    fn snapshot_and_restore_never_overwrite_an_existing_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let marker = job.data.join(".try_recovery_pending.json");
+        fs::write(&marker, b"unknown recovery").unwrap();
+        assert!(snapshot(&mut job, root.path()).is_err());
+        assert!(!root.path().join("profile_backup").exists());
+        fs::remove_file(&marker).unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        fs::write(&marker, b"unknown recovery").unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"unknown recovery");
+        assert_eq!(fs::read(&job.target).unwrap(), b"new program");
+    }
+
+    #[test]
+    fn a_pending_profile_belongs_to_exactly_one_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let state = job.data.join("state.json");
+        fs::write(&state, b"original").unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        fs::write(&state, b"temporary data").unwrap();
+        let mut recovery: Recovery =
+            serde_json::from_slice(&fs::read(root.path().join("recovery.json")).unwrap()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        recovery::Pending::protect(&job, other.path(), &recovery).unwrap();
+        let guard = job.data.join(".try_recovery_pending.json");
+        let original = fs::read(&guard).unwrap();
+        let independent = Store::open(directory.path().join("independent")).unwrap();
+        verify_startup(&independent).unwrap();
+        assert!(snapshot(&mut job, other.path()).is_err());
+        assert!(!other.path().join("profile_backup").exists());
+        assert!(restore(&job, root.path()).is_err());
+        assert_eq!(fs::read(&job.target).unwrap(), b"new program");
+        assert_eq!(fs::read(&state).unwrap(), b"temporary data");
+        recovery
+            .original
+            .insert("state.json".into(), Some("b".repeat(64)));
+        assert!(recovery::Pending::protect(&job, other.path(), &recovery).is_err());
+        assert_eq!(fs::read(guard).unwrap(), original);
+    }
+
+    #[test]
+    fn an_uninstalled_or_committed_snapshot_cannot_place_a_profile_on_hold() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let marker = job.data.join(".try_recovery_pending.json");
+        snapshot(&mut job, root.path()).unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        assert!(!marker.exists());
+        replace(&job, root.path()).unwrap();
+        fs::write(root.path().join("committed"), &job.nonce).unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        assert!(!marker.exists());
+        assert_eq!(fs::read(job.target).unwrap(), b"new program");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn startup_rejects_a_mixed_profile_until_manual_repair_is_complete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(folder.path());
+        let original = crate::knowledge::Library::default();
+        let state = job.data.join("state.json");
+        let memory = job.data.join("learning_state.json");
+        let cache = job.data.join("update_check_state.json");
+        Store::open(job.data.clone())
+            .unwrap()
+            .save(&original)
+            .unwrap();
+        let state_bytes = fs::read(&state).unwrap();
+        fs::write(&memory, b"learning before update").unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        fs::write(&state, b"changed").unwrap();
+        fs::write(&memory, b"new learning").unwrap();
+        fs::write(&cache, b"cache from the attempted update").unwrap();
+
+        // Stop after restoring the first file, then leave the helper entirely.
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&memory)
+            .unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        drop(lock);
+        let store = Store::open(job.data.clone()).unwrap();
+        assert_eq!(fs::read(&state).unwrap(), state_bytes);
+        let error = verify_startup(&store).unwrap_err();
+        assert!(error.contains("learning_state.json"));
+        assert!(error.contains("update_check_state.json"));
+        assert_eq!(fs::read(&memory).unwrap(), b"new learning");
+
+        // Simulate the manual steps shown in the startup message.
+        fs::rename(&memory, folder.path().join("preserved_memory")).unwrap();
+        let backup = root.path().join("profile_backup/learning_state.json");
+        fs::copy(&backup, &memory).unwrap();
+        assert!(verify_startup(&store).is_err());
+        fs::rename(&cache, folder.path().join("preserved_cache")).unwrap();
+        verify_startup(&store).unwrap();
+        assert_eq!(store.load().unwrap(), original);
+        assert!(!job.data.join(".try_recovery_pending.json").exists());
+        assert!(backup.is_file());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn startup_can_recheck_a_temporarily_locked_file_without_replaying_the_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let state = job.data.join("state.json");
+        let marker = job.data.join(".try_recovery_pending.json");
+        fs::write(&state, b"original").unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&state)
+            .unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        let store = Store::open(job.data.clone()).unwrap();
+        assert!(verify_startup(&store).unwrap_err().contains("state.json"));
+        assert!(marker.exists());
+        drop(lock);
+        // The file was already correct. Startup needs no access to the helper
+        // or its snapshot, even if the update directory has since been moved.
+        drop(root);
+        verify_startup(&store).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(fs::read(state).unwrap(), b"original");
+    }
+
     #[test]
     fn rollback_restores_profile_bytes_and_preserves_images() {
         let directory = tempfile::tempdir().unwrap();
@@ -710,6 +1101,168 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
+    fn interrupted_profile_writes_retry_under_the_same_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        for (index, blocked) in PROFILE_FILES.iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut job, root) = fixture(directory.path());
+            for name in PROFILE_FILES {
+                fs::write(job.data.join(name), b"before").unwrap();
+            }
+            snapshot(&mut job, root.path()).unwrap();
+            replace(&job, root.path()).unwrap();
+            for name in PROFILE_FILES {
+                fs::write(job.data.join(name), b"after").unwrap();
+            }
+            // Permit the preflight reads but deny atomic replacement.
+            let mut guard = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(job.data.join(blocked))
+                    .unwrap(),
+            );
+            restore_with_retry(&job, root.path(), |error| {
+                assert!(guard.is_some(), "second failure: {error}");
+                assert_eq!(fs::read(&job.target).unwrap(), b"old program");
+                assert!(!root.path().join("rolled_back").exists());
+                assert!(job.data.join(".try_recovery_pending.json").exists());
+                assert!(Store::open(job.data.clone()).is_err());
+                let pending: Recovery = serde_json::from_slice(
+                    &fs::read(root.path().join("recovery.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(matches!(pending.step, RestoreStep::Profile { verified, .. } if verified == index));
+                drop(guard.take());
+                true
+            })
+            .unwrap();
+            assert!(guard.is_none());
+            assert!(!job.data.join(".try_recovery_pending.json").exists());
+            for name in PROFILE_FILES {
+                assert_eq!(fs::read(job.data.join(name)).unwrap(), b"before");
+                assert_eq!(
+                    fs::read(root.path().join("profile_backup").join(name)).unwrap(),
+                    b"before"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declining_recovery_never_restarts_a_partially_restored_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let state = job.data.join("state.json");
+        let memory = job.data.join("learning_state.json");
+        fs::write(&state, b"original").unwrap();
+        fs::write(&memory, b"original memory").unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        fs::write(&state, b"from new version").unwrap();
+        fs::write(&memory, b"new memory").unwrap();
+        // Simulate an interruption with the program and first file restored,
+        // then an intervening write to the next pending file.
+        let mut pending: Recovery =
+            serde_json::from_slice(&fs::read(root.path().join("recovery.json")).unwrap()).unwrap();
+        let before = PROFILE_FILES
+            .map(|name| (name.into(), profile_hash(&job.data.join(name)).unwrap()))
+            .into();
+        pending.step = RestoreStep::Profile {
+            before,
+            verified: 1,
+        };
+        pending.save(root.path()).unwrap();
+        restore_program(&job, root.path()).unwrap();
+        fs::write(&state, b"original").unwrap();
+        fs::write(&memory, b"later study").unwrap();
+        let mut failure = FailureAction::RestartUnchanged;
+        let result = finish_recovery(
+            &job,
+            root.path(),
+            &mut failure,
+            |error| {
+                assert!(error.contains("learning_state.json"));
+                assert!(Store::open(job.data.clone()).is_err());
+                false
+            },
+            || panic!("restarted before completing recovery"),
+        );
+        assert!(result.is_err());
+        assert_eq!(failure, FailureAction::Handled);
+        assert!(!root.path().join("rolled_back").exists());
+        assert!(!root.path().join("previous").exists());
+        assert_eq!(fs::read(memory).unwrap(), b"later study");
+        assert_eq!(
+            fs::read(root.path().join("profile_backup/learning_state.json")).unwrap(),
+            b"original memory"
+        );
+    }
+
+    #[test]
+    fn recovery_checks_the_complete_backup_and_does_not_replay_over_new_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        for name in PROFILE_FILES {
+            fs::write(job.data.join(name), name).unwrap();
+        }
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        let state = job.data.join("state.json");
+        fs::write(&state, b"changed by startup").unwrap();
+        let backup = root.path().join("profile_backup/update_check_state.json");
+        fs::write(&backup, b"damaged").unwrap();
+        assert!(
+            restore(&job, root.path())
+                .unwrap_err()
+                .contains("update_check_state.json")
+        );
+        assert_eq!(fs::read(&state).unwrap(), b"changed by startup");
+        fs::write(&backup, b"update_check_state.json").unwrap();
+        restore(&job, root.path()).unwrap();
+        assert_eq!(fs::read(&state).unwrap(), b"state.json");
+        fs::write(&state, b"new user edits").unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        assert_eq!(fs::read(&state).unwrap(), b"new user edits");
+        assert!(!job.data.join(".try_recovery_pending.json").exists());
+    }
+
+    #[test]
+    fn recovery_resumes_after_a_write_before_the_progress_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut job, root) = fixture(directory.path());
+        let state = job.data.join("state.json");
+        let cache = job.data.join("update_check_state.json");
+        fs::write(&state, b"original").unwrap();
+        snapshot(&mut job, root.path()).unwrap();
+        replace(&job, root.path()).unwrap();
+        fs::write(&state, b"temporary").unwrap();
+        fs::write(&cache, b"new").unwrap();
+        let mut pending: Recovery =
+            serde_json::from_slice(&fs::read(root.path().join("recovery.json")).unwrap()).unwrap();
+        let before = PROFILE_FILES
+            .map(|name| (name.into(), profile_hash(&job.data.join(name)).unwrap()))
+            .into();
+        pending.step = RestoreStep::Profile {
+            before,
+            verified: 0,
+        };
+        pending.save(root.path()).unwrap();
+        restore_program(&job, root.path()).unwrap();
+        fs::write(&state, b"original").unwrap();
+        fs::write(&cache, b"written after checkpoint").unwrap();
+        assert!(restore(&job, root.path()).is_err());
+        assert_eq!(fs::read(&cache).unwrap(), b"written after checkpoint");
+        fs::write(&cache, b"new").unwrap();
+        restore(&job, root.path()).unwrap();
+        assert_eq!(fs::read(state).unwrap(), b"original");
+        assert!(!cache.exists());
+    }
+
+    #[test]
     fn concurrent_or_stale_installations_never_replace_a_program() {
         let directory = tempfile::tempdir().unwrap();
         let (mut job, root) = fixture(directory.path());
@@ -722,12 +1275,12 @@ mod tests {
             .open(directory.path().join(".try_update.lock"))
             .unwrap();
         other.try_lock().unwrap();
-        assert!(apply_and_start(&mut job, root.path()).is_err());
+        assert!(apply_and_start(&mut job, root.path(), &mut FailureAction::Report).is_err());
         assert_eq!(fs::read(&job.target).unwrap(), b"old program");
         assert!(!root.path().join("profile_backup").exists());
         drop(other);
         fs::write(&job.target, b"changed by another update").unwrap();
-        assert!(apply_and_start(&mut job, root.path()).is_err());
+        assert!(apply_and_start(&mut job, root.path(), &mut FailureAction::Report).is_err());
         assert_eq!(fs::read(&job.target).unwrap(), b"changed by another update");
         assert!(!root.path().join("previous").exists());
     }
@@ -738,7 +1291,7 @@ mod tests {
         let (mut job, root) = fixture(directory.path());
         job.old_sha256 = digest_file(&job.target).unwrap();
         fs::remove_file(root.path().join("payload.exe")).unwrap();
-        assert!(apply_and_start(&mut job, root.path()).is_err());
+        assert!(apply_and_start(&mut job, root.path(), &mut FailureAction::Report).is_err());
         assert_eq!(fs::read(&job.target).unwrap(), b"old program");
         let text = fs::read_to_string(job.data.join("logs/try_rCURRENT.log")).unwrap();
         assert!(text.contains("event=install_started target=v1.2.3"));

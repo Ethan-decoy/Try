@@ -57,6 +57,7 @@ impl App {
 
         bindings::connect(self, &window);
 
+        self.rendered_pack.set(None);
         self.main_window.replace(Some(window.clone_strong()));
         self.refresh();
         if let Err(error) = window.show() {
@@ -68,8 +69,20 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn commit_quick_draft(&self) -> bool {
+        let window = self
+            .main_window
+            .borrow()
+            .as_ref()
+            .map(ComponentHandle::clone_strong);
+        window.is_none_or(|window| window.invoke_commit_quick())
+    }
+
     pub(super) fn request_leave(self: &Rc<Self>, action: LeaveAction) {
-        if self.pack_transfer.borrow().is_running() {
+        if self.pending_judgment.borrow().is_some()
+            || self.pack_transfer.borrow().is_running()
+            || !self.commit_quick_draft()
+        {
             return;
         }
         let window = self
@@ -78,7 +91,10 @@ impl App {
             .as_ref()
             .map(ComponentHandle::clone_strong);
         if let Some(window) = window
-            && (self.editor_has_changes(&window) || changed_metadata(&window).is_some())
+            && (self.editor_has_changes(&window)
+                || changed_metadata(&window).is_some()
+                || window.get_quiet_time_dirty()
+                || window.get_leave_pending())
         {
             if self.pending_leave.get().is_none() {
                 self.pending_leave.set(Some(action));
@@ -100,11 +116,34 @@ impl App {
         self.finish_leave(action);
     }
 
-    fn finish_leave(self: &Rc<Self>, action: LeaveAction) {
+    pub(super) fn finish_leave(self: &Rc<Self>, action: LeaveAction) {
+        // A draft can outlive the settings tab. Check it after the foreground
+        // editor, including a save resumed by a judgment confirmation.
+        let window = self
+            .main_window
+            .borrow()
+            .as_ref()
+            .map(ComponentHandle::clone_strong);
+        if let Some(window) = window
+            && window.get_quiet_time_dirty()
+        {
+            self.set_quiet_range(&window.get_quiet_start(), &window.get_quiet_end());
+            if window.get_quiet_time_dirty() {
+                window.invoke_finish_metadata_edit();
+                window.set_current_tab(1);
+                window.set_settings_section(0);
+                self.focus_quiet_draft(&window);
+                return;
+            }
+        }
+        self.perform_leave(action);
+    }
+
+    fn perform_leave(self: &Rc<Self>, action: LeaveAction) {
         match action {
             LeaveAction::Background => self.close_main(),
             LeaveAction::Quit => self.quit(),
-            LeaveAction::Practice => self.report(self.show_practice(), ""),
+            LeaveAction::Practice => self.report_error(self.show_practice()),
         }
     }
 
@@ -117,6 +156,9 @@ impl App {
     }
 
     fn resolve_leave(self: &Rc<Self>, save: bool) {
+        if self.pending_judgment.borrow().is_some() {
+            return;
+        }
         let Some(action) = self.pending_leave.get() else {
             return;
         };
@@ -135,7 +177,17 @@ impl App {
             if self.pending_card_delete.borrow().is_some() {
                 self.cancel_delete_card();
             }
-            self.save_editor();
+            // A quiet-hours draft alone must not create a blank new card.
+            if self.editor_has_changes(&window) {
+                self.save_editor();
+            } else {
+                self.close_editor();
+            }
+            if self.pending_judgment.borrow().is_some() {
+                // Transfer the pending leave to this exact confirmation.
+                window.set_leave_pending(false);
+                return;
+            }
             if self.editor.borrow().is_some() {
                 self.cancel_leave();
                 return;
@@ -150,24 +202,18 @@ impl App {
         self.pending_leave.take();
         // If opening a practice card fails, the original editing surface remains available.
         window.set_leave_pending(false);
-        self.finish_leave(action);
+        if save {
+            self.finish_leave(action);
+        } else {
+            self.perform_leave(action);
+        }
     }
 
     pub(super) fn close_main(self: &Rc<Self>) {
-        self.close_structured_math_for(false);
-        self.close_image_preview();
-        self.editor_image.borrow_mut().take();
-        self.image_revision
-            .set(self.image_revision.get().wrapping_add(1));
+        self.discard_editor();
         self.row_render_timer.stop();
         self.pending_rows.borrow_mut().clear();
-        self.editor_preview_timer.stop();
-        self.editor.borrow_mut().take();
-        self.editor_initial.borrow_mut().take();
         self.pending_leave.take();
-        self.math_fields.borrow_mut().clear();
-        self.math_paths.borrow_mut().clear();
-        self.math_pending.set(false);
         let window = self.main_window.borrow_mut().take();
         if let Some(window) = window {
             self.main_tab.set(window.get_current_tab());
@@ -177,7 +223,7 @@ impl App {
         self.pending_import.borrow_mut().take();
         self.pack_transfer.take();
         self.pending_delete.borrow_mut().take();
-        self.pending_card_delete.borrow_mut().take();
+        self.quick_version.borrow_mut().take();
         self.refresh_tray_navigation();
         self.collect_media();
         self.arm_reminder();

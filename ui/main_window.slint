@@ -1,4 +1,4 @@
-import { DesktopButton, ParticipationCheck, AnswerModeMenu, ActionMenu, ConfirmationDialog } from "desktop_controls.slint";
+import { DesktopButton, ParticipationCheck, AnswerModeMenu, ActionMenu, ConfirmationDialog, ScrollableText } from "desktop_controls.slint";
 import { Theme } from "theme.slint";
 import { DesktopWindow, WindowControlBounds } from "desktop_window.slint";
 import { Button, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
@@ -29,6 +29,73 @@ export struct CardRow {
     rendered: bool,
     formula-scale: float,
     preview: AnswerOption,
+}
+
+enum EditorErrorArea { form, name, field, pick }
+
+component MetadataActions inherits HorizontalLayout {
+    in property <string> cancel-label;
+    in property <string> save-label;
+    in property <bool> enabled;
+    callback cancel();
+    callback save();
+    spacing: 4px; horizontal-stretch: 0;
+    DesktopButton {
+        text: @tr("取消"); accessible-label: root.cancel-label;
+        min-width: self.preferred-width; y: (parent.height - self.height) / 2;
+        enabled: root.enabled;
+        activated => { root.cancel(); }
+        if self.enabled : Tooltip { text: @markdown("\{@keys(Escape).to-string()}"); }
+    }
+    DesktopButton {
+        text: @tr("保存"); accessible-label: root.save-label; primary: true;
+        min-width: self.preferred-width; y: (parent.height - self.height) / 2;
+        enabled: root.enabled;
+        activated => { root.save(); }
+        if self.enabled : Tooltip { text: @markdown("\{@keys(Control + S).to-string()}"); }
+    }
+}
+
+component MetadataError inherits Text {
+    color: Theme.wrong-ink; font-size: 12px; wrap: word-wrap;
+    accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+}
+
+// Keep one bubbling shortcut for the header (including the type switch)
+// and the form. Dialogs, the sidebar and window controls are siblings.
+component WorkspaceContent inherits FocusScope {
+    in property <length> side-padding;
+    in property <length> bottom-padding;
+    in property <bool> compact;
+    in property <bool> save-enabled;
+    in property <bool> metadata-editing;
+    callback save();
+    callback cancel-metadata();
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    capture-key-pressed(event) => {
+        if root.metadata-editing && event.text == Key.Escape {
+            if !event.repeat { root.cancel-metadata(); }
+            return accept;
+        }
+        return reject;
+    }
+    // Let the focused input handle the key first. Slint maps Command to
+    // Control on macOS. The formula keyboard has its own apply/cancel cycle.
+    key-pressed(event) => {
+        if root.save-enabled && !MathInputState.open && !event.repeat
+            && event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt
+            && !event.modifiers.shift && event.text.to-lowercase() == "s" {
+            root.save();
+            return accept;
+        }
+        return reject;
+    }
+    VerticalLayout {
+        padding: root.side-padding; padding-top: root.compact ? 12px : 20px;
+        padding-bottom: root.bottom-padding; spacing: root.compact ? 8px : 14px;
+        @children
+    }
 }
 
 component EditorModeSwitch inherits KeyboardFocus {
@@ -267,8 +334,14 @@ export component MainWindow inherits DesktopWindow {
 
     in property <[PackRow]> packs;
     in property <string> participation-summary;
+    in property <bool> can-practice;
+    in property <bool> uses-menu-bar;
+    in property <string> reminder-status;
+    private property <string> manual-hint: root.uses-menu-bar ? @tr("从菜单栏选择「练习」")
+        : root.knowledge-only ? @tr("左键点托盘图标看一题") : @tr("左键点托盘图标练一题");
     in property <int> selected-index: 0;
     in property <string> selected-name;
+    private property <string> display-name: root.has-selection ? root.packs[root.selected-index].name : "";
     in property <bool> selected-enabled;
     in property <bool> selection-partial;
     in property <string> selected-card-count;
@@ -295,22 +368,54 @@ export component MainWindow inherits DesktopWindow {
     in-out property <bool> name-editing;
     in-out property <bool> description-editing;
     in-out property <bool> tag-editing;
-    private property <bool> update-editing: root.editor-visible || root.import-pending || root.leave-pending || root.pack-transfer-busy
-        || root.name-editing || root.description-editing || root.tag-editing || MathInputState.open;
+    private property <bool> metadata-editing: root.name-editing || root.description-editing || root.tag-editing;
+    private property <bool> update-editing: root.editor-visible || root.import-pending || root.leave-pending || root.pack-transfer-busy || root.judgment-confirmation != ""
+        || root.metadata-editing || MathInputState.open || root.quick-dirty || root.quiet-time-dirty;
     changed update-editing => { root.update-editing-changed(); }
     in-out property <string> name-draft;
     in-out property <string> description-draft;
     in-out property <string> tag-draft;
     in-out property <string> metadata-error;
-    private property <bool> editing: root.editor-visible || root.name-editing || root.description-editing || root.tag-editing;
-    private property <bool> action-pending: root.import-pending || root.delete-pending || root.card-delete-pending
+    private property <bool> editing: root.editor-visible || root.metadata-editing;
+    private property <bool> action-pending: root.import-pending || root.delete-pending || root.card-delete-pending || root.judgment-confirmation != ""
         || root.leave-pending || root.pack-transfer-busy;
-    out property <bool> tray-settings-available: !root.editing && !root.action-pending;
+    out property <bool> tray-settings-available: !root.editing && !root.action-pending && !root.quick-dirty;
     changed tray-settings-available => { root.tray-navigation-changed(); }
     private property <length> participation-column: 36px;
-    private property <length> mode-column: 88px;
-    private property <length> answer-column: clamp(question-list.visible-width * 0.26, 100px, 228px);
+    in property <bool> has-separate-answers: true;
+    private property <length> mode-column: root.knowledge-only ? 0px : 88px;
+    private property <length> answer-column: !root.knowledge-only
+        ? clamp(question-list.visible-width * 0.26, 100px, 228px)
+        : root.has-separate-answers ? clamp(question-list.visible-width * 0.38, 148px, 360px) : 0px;
     in property <[AnswerOption]> quick-options;
+    // Keep the draft with the window. A row may lose focus after CloseRequested
+    // or be rebound to another card before a focus callback runs.
+    private property <string> quick-pack;
+    private property <string> quick-card;
+    private property <string> quick-input;
+    private property <string> quick-error;
+    private property <int> quick-focus;
+    private property <length> quick-scroll-y;
+    out property <bool> quick-dirty: root.quick-card != "";
+    function cancel-quick() {
+        root.cancel-quick-answer();
+        root.quick-card = "";
+        root.quick-pack = "";
+        root.quick-input = "";
+        root.quick-error = "";
+    }
+    public function commit-quick() -> bool {
+        if !root.quick-dirty { return true; }
+        root.quick-error = root.save-quick-answer(root.quick-pack, root.quick-card, root.quick-input);
+        if root.quick-error != "" {
+            // ListView can recycle a row while its invalid draft is still pending.
+            root.question-scroll-y = root.quick-scroll-y;
+            root.quick-focus += 1;
+            return false;
+        }
+        root.cancel-quick();
+        return true;
+    }
     in property <bool> has-selection;
     in property <int> interval-minutes: 30;
     in property <[string]> interval-options;
@@ -359,22 +464,34 @@ export component MainWindow inherits DesktopWindow {
     in property <bool> animate-leave-confirmation;
     out property <bool> leave-from-pointer;
     private property <int> draft-focus-request;
+    private property <int> pack-name-focus-request;
+    private property <int> editor-pick-focus-request;
     in property <string> import-description;
     in property <bool> delete-pending;
     in property <string> delete-description;
     in-out property <int> current-tab: 0;
     in property <bool> editor-visible;
     private property <length> editor-action-width: max(64px, editor-cancel.preferred-width, editor-save.preferred-width);
-    changed editor-visible => { if !root.editor-visible { editor-entrance.play(false); } }
+    changed editor-visible => {
+        if !root.editor-visible {
+            editor-entrance.play(false);
+            root.focus-new-aliases = false;
+            root.resume-aliases = false;
+        }
+    }
     in property <bool> editor-new-pack;
     in property <bool> editor-can-delete;
     in property <bool> card-delete-pending;
     in property <string> card-delete-prompt;
+    in property <string> judgment-confirmation;
     in property <string> editor-title;
     in-out property <int> editor-answer-mode;
     in-out property <int> editor-correct-choice;
     in-out property <int> editor-truth-choice: -1;
-    in property <string> editor-error;
+    in-out property <string> editor-error;
+    private property <EditorErrorArea> editor-error-area;
+    private property <int> editor-error-field: -1;
+    changed editor-error => { if root.editor-error == "" { root.reset-editor-error-area(); } }
     in property <string> editor-preview-error;
     in property <AnswerOption> editor-prompt-preview;
     in property <AnswerOption> editor-answer-preview;
@@ -404,27 +521,27 @@ export component MainWindow inherits DesktopWindow {
     in-out property <float> math-canvas-top;
     in-out property <float> math-canvas-scale: 1;
     in-out property <string> editor-pack-name;
-    in-out property <string> editor-prompt;
-    in-out property <string> editor-answer;
     in-out property <string> editor-aliases;
     in property <image> editor-picture;
     in property <float> editor-picture-width;
     in property <float> editor-picture-height;
     in property <bool> editor-image-loading;
+    in property <string> editor-image-error;
+    private property <string> editor-notice: root.editor-error-area == EditorErrorArea.form && root.editor-error != ""
+        ? root.editor-error + (root.editor-image-error == "" ? "" : "\n" + root.editor-image-error)
+        : root.editor-image-error;
     out property <length> editor-picture-view-height;
     in property <bool> editor-has-image;
-    in-out property <string> editor-prompt-latex;
-    in-out property <string> editor-answer-latex;
-    in-out property <string> editor-choice-one;
-    in-out property <string> editor-choice-two;
-    in-out property <string> editor-choice-one-latex;
-    in-out property <string> editor-choice-two-latex;
-    in-out property <string> editor-statement;
-    in-out property <string> editor-statement-latex;
-    in-out property <bool> editor-is-true;
-    in-out property <string> editor-correction;
-    in-out property <string> editor-correction-latex;
+    changed editor-has-image => {
+        if root.editor-has-image && root.editor-error-area == EditorErrorArea.field
+            && root.editor-error-field == 0 && !root.math-field-formula {
+            root.editor-error = "";
+        }
+    }
     in-out property <bool> editor-extra;
+    private property <bool> focus-new-aliases;
+    private property <bool> resume-aliases;
+    private property <int> alias-focus-request;
     out property <float> pixel-scale: 1px / 1phx;
     out property <length> question-area-height: content-area.height;
     out property <length> question-area-top: content-area.absolute-position.y;
@@ -437,6 +554,8 @@ export component MainWindow inherits DesktopWindow {
     out property <length> participation-width: root.participation-column;
     out property <length> pack-list-top: pack-list.absolute-position.y;
     out property <length> pack-list-left: pack-list.absolute-position.x;
+    out property <length> pack-list-height: pack-list.visible-height;
+    out property <length> pack-list-offset: pack-list.content-y;
     out property <length> pack-toggle-center-x: pack-list.toggle-center-x;
     out property <length> pack-row-height: pack-list.row-height;
     out property <length> pack-row-stride: pack-list.row-stride;
@@ -499,12 +618,15 @@ export component MainWindow inherits DesktopWindow {
     callback delete-row(int);
     callback confirm-card-delete();
     callback cancel-card-delete();
+    callback resolve-judgment(int);
     callback preview-editor();
     callback choose-question-image();
     callback remove-question-image();
     callback preview-question-image();
     callback request-row-formula(int);
     callback save-quick-answer(string, string, string) -> string;
+    callback begin-quick-answer(string, string);
+    callback cancel-quick-answer();
     callback prepare-quick-options(string, string);
     callback choose-quick-answer(string, string, int, int) -> string;
     callback activate-content(int);
@@ -542,14 +664,15 @@ export component MainWindow inherits DesktopWindow {
     callback choose-pause(int);
     callback choose-language(int);
     callback choose-appearance(int);
-    callback set-pause(int);
-    callback set-interval(int);
-    callback set-feedback(int);
-    callback set-knowledge-duration(int);
+    callback set-pause(int) -> bool;
+    callback set-interval(int) -> bool;
+    callback set-feedback(int) -> bool;
+    callback set-knowledge-duration(int) -> bool;
     callback set-autostart(bool);
     callback set-quiet-enabled(bool);
     callback set-quiet-range(string, string);
     callback edit-quiet-range(string, string);
+    callback discard-quiet-range();
     callback set-corner(int);
     callback set-card-locked(bool);
     callback reset-card-size();
@@ -583,27 +706,96 @@ export component MainWindow inherits DesktopWindow {
     }
     public function hide-notices() { notices-popup.close(); }
     public function show-pause-details() { root.current-tab = 1; settings-page.show-pause-details(); }
+    public function focus-quiet-range(end: bool) { settings-page.focus-quiet-range(end); }
     public function reset-editor-scroll() { root.editor-scroll-y = 0px; }
+    public function reveal-added-card() {
+        // Wait for the list to regain its viewport after the editor closes.
+        reveal-last-row.refine = false;
+        reveal-last-row.running = true;
+    }
+    reveal-last-row := Timer {
+        private property <bool> refine;
+        running: false; interval: 1ms;
+        triggered => {
+            if !root.matrix-visible { self.running = false; return; }
+            // A long ListView seek estimates the first visible row. Align
+            // once more after that page has been measured to reveal the tail.
+            root.question-scroll-y = min(0px, question-list.visible-height - question-list.content-height);
+            if self.refine { self.running = false; }
+            self.refine = true;
+        }
+    }
     public function reset-overview() {
+        reveal-last-row.running = false;
+        // Replacing a pack can leave its index unchanged.
+        pack-list.reveal(root.selected-index);
+        root.question-scroll-y = 0px;
         root.animate-description = false; root.description-expanded = false;
+        root.finish-metadata-edit();
+    }
+    public function finish-metadata-edit() {
         root.name-editing = false; root.description-editing = false; root.tag-editing = false;
+        root.metadata-error = "";
     }
     function pick-import(pointer: bool) {
         root.import-from-pointer = pointer; root.import-pack(); root.import-from-pointer = false;
     }
     editor-entrance := EntranceMotion { duration: 165ms; }
     public function restore-draft-focus() {
-        if root.card-delete-pending || root.delete-pending || root.import-pending { return; }
-        if root.editor-visible && MathInputState.open { MathInputState.focus-request += 1; }
+        if root.card-delete-pending || root.delete-pending || root.import-pending || root.judgment-confirmation != "" { return; }
+        if root.current-tab == 1 && root.settings-section == 0 && root.quiet-hours-enabled && root.quiet-time-dirty && !root.editing {
+            settings-page.resume-quiet-range();
+            return;
+        }
+        if root.editor-visible && MathInputState.open {
+            MathInputState.focus-request += 1;
+            root.draft-focus-request += 1;
+        }
+        else if root.editor-visible && root.editor-error-area == EditorErrorArea.pick { root.editor-pick-focus-request += 1; }
+        else if root.editor-visible && root.resume-aliases && root.editor-extra && root.editor-answer-mode == 0
+            && root.editor-error == "" && root.math-error == "" { root.alias-focus-request += 1; }
+        else if root.editor-visible && root.editor-new-pack && root.math-active-field < 0 { root.pack-name-focus-request += 1; }
         else { root.draft-focus-request += 1; }
+        root.resume-aliases = false;
     }
-    public function begin-rename() { root.metadata-error = ""; root.name-draft = root.selected-name; root.name-editing = true; }
+    public function begin-rename() {
+        if !root.commit-quick() { return; }
+        root.metadata-error = ""; root.name-draft = root.selected-name; root.name-editing = true;
+    }
     public function begin-description-edit() {
+        if !root.commit-quick() { return; }
         root.metadata-error = ""; root.description-draft = root.selected-description;
         root.animate-description = false; root.description-expanded = true; root.description-editing = true;
     }
-    public function begin-tag-edit() { root.metadata-error = ""; root.tag-draft = root.selected-tag; root.tag-editing = true; }
-    public function select-truth(value: bool) { root.editor-is-true = value; root.editor-truth-choice = value ? 0 : 1; }
+    public function begin-tag-edit() {
+        if !root.commit-quick() { return; }
+        root.metadata-error = ""; root.tag-draft = root.selected-tag; root.tag-editing = true;
+    }
+    public function reset-editor-error-area() { root.editor-error-area = EditorErrorArea.form; }
+    public function toggle-editor-aliases() {
+        // Existing aliases may be shown automatically when opening a card
+        // or restoring an answer. Focus only on an explicit expansion.
+        root.focus-new-aliases = !root.editor-extra;
+        root.editor-extra = !root.editor-extra;
+    }
+    public function focus-editor-name() {
+        root.editor-error-area = EditorErrorArea.name;
+        root.reset-editor-scroll();
+        root.pack-name-focus-request += 1;
+    }
+    public function focus-editor-field(field: int) {
+        root.editor-error-area = EditorErrorArea.field;
+        root.editor-error-field = field;
+        root.draft-focus-request += 1;
+    }
+    public function focus-editor-pick() {
+        root.editor-error-area = EditorErrorArea.pick;
+        root.editor-pick-focus-request += 1;
+    }
+    public function select-truth(value: bool) {
+        root.editor-truth-choice = value ? 0 : 1;
+        root.editor-error = "";
+    }
 
     HorizontalLayout {
         y: root.titlebar-height; width: root.width; height: root.height - self.y;
@@ -628,7 +820,12 @@ export component MainWindow inherits DesktopWindow {
                     select(index) => { root.select-pack(index); }
                     toggle-participation(id, value) => { root.toggle-pack(id, value); }
                 }
-                if root.packs.length > 0 : Text { text: root.participation-summary; color: Theme.muted; font-size: 11px; height: 22px; vertical-alignment: center; overflow: elide; }
+                if root.participation-summary != "" : Text {
+                    text: root.participation-summary;
+                    color: Theme.muted; font-size: 12px; height: 22px; vertical-alignment: center; overflow: elide;
+                    accessible-role: text; accessible-label: self.text;
+                    Tooltip { text: @markdown("\{root.participation-summary}"); }
+                }
                 Rectangle { height: 1px; background: Theme.border; }
                 HorizontalLayout {
                     spacing: 2px;
@@ -640,7 +837,7 @@ export component MainWindow inherits DesktopWindow {
                         background: self.enabled && self.checked ? Theme.selected
                             : self.enabled && self.hovered ? Theme.hover : transparent;
                         activated => {
-                            if root.current-tab != 1 {
+                            if root.current-tab != 1 && root.commit-quick() {
                                 settings-page.reveal(self.pointer-activation);
                                 root.current-tab = 1;
                             }
@@ -658,40 +855,45 @@ export component MainWindow inherits DesktopWindow {
             }
         }
         Rectangle { width: 1px; background: Theme.border; }
-        VerticalLayout {
-            padding: root.workspace-margin; padding-top: root.viewport-height < 540px ? 12px : 20px;
-            padding-bottom: root.footer-bottom-padding; spacing: root.viewport-height < 540px ? 8px : 14px;
+        WorkspaceContent {
+            side-padding: root.workspace-margin; bottom-padding: root.footer-bottom-padding;
+            compact: root.viewport-height < 540px;
+            metadata-editing: root.library-visible && root.metadata-editing && !root.action-pending
+                && !about-popup.is-open && !notices-popup.is-open;
+            save-enabled: self.metadata-editing || (root.current-tab == 0 && editor-save.enabled && !about-popup.is-open && !notices-popup.is-open);
+            cancel-metadata => { root.finish-metadata-edit(); }
+            save => {
+                if root.name-editing { root.save-pack-name(); }
+                else if root.tag-editing { root.save-pack-tag(); }
+                else if root.description-editing { root.save-pack-description(); }
+                else { root.save-editor(); }
+            }
             overview := VerticalLayout {
                 vertical-stretch: 0;
                 spacing: root.library-visible ? 4px : 8px;
                 HorizontalLayout {
                     height: 40px; spacing: root.editor-visible ? 6px : 0px;
                     if root.library-visible && root.has-selection : HorizontalLayout {
-                        spacing: 4px; padding-right: 4px; min-width: 0px; horizontal-stretch: 0;
+                        spacing: 4px; padding-right: root.name-editing ? 0px : 4px;
+                        min-width: 0px; horizontal-stretch: root.name-editing ? 1 : 0;
                         Rectangle {
                             min-width: 0px;
-                            preferred-width: root.name-editing ? max(160px, title-measure.preferred-width, draft-measure.preferred-width) : title-measure.preferred-width;
-                            horizontal-stretch: 0; height: 40px;
+                            preferred-width: root.name-editing ? 0px : title-measure.preferred-width;
+                            horizontal-stretch: root.name-editing ? 1 : 0; height: 40px;
                             background: transparent;
                             title-measure := Text {
                                 visible: false;
-                                text: root.selected-name;
+                                text: root.display-name;
                                 font-size: root.title-size; font-weight: 600;
                             }
-                            draft-measure := Text {
-                                visible: false;
-                                text: root.name-draft;
-                                font-size: root.title-size; font-weight: 600;
-                            }
-                            if !root.name-editing : Text { width: parent.width; height: parent.height; text: root.selected-name; color: Theme.ink; font-size: root.title-size; font-weight: 600; vertical-alignment: center; overflow: elide; }
-                            if !root.name-editing && self.width < title-measure.preferred-width : Tooltip { text: @markdown("\{root.selected-name}"); }
+                            if !root.name-editing : Text { width: parent.width; height: parent.height; text: root.display-name; color: Theme.ink; font-size: root.title-size; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                            if !root.name-editing && self.width < title-measure.preferred-width : Tooltip { text: @markdown("\{root.display-name}"); }
                             if root.name-editing : FocusScope {
                                 width: parent.width; height: parent.height;
                                 private property <int> restore-focus: root.draft-focus-request;
                                 forward-focus: rename-input;
-                                init => { rename-input.focus(); }
+                                init => { rename-input.focus(); rename-input.select-all(); }
                                 changed restore-focus => { rename-input.focus(); }
-                                capture-key-pressed(event) => { if event.text == Key.Escape { root.name-editing = false; return accept; } return reject; }
                                 rename-input := TextInput {
                                     x: 0px; y: 0px; width: parent.width; height: parent.height;
                                     text <=> root.name-draft;
@@ -699,24 +901,30 @@ export component MainWindow inherits DesktopWindow {
                                     font-size: root.title-size; font-weight: 600;
                                     color: Theme.ink;
                                     vertical-alignment: center;
-                                    selection-background-color: Theme.hover;
+                                    selection-background-color: Theme.selection;
                                     selection-foreground-color: Theme.ink;
                                     accessible-label: @tr("知识包名称");
+                                    edited => { root.metadata-error = ""; }
                                     accepted => { root.save-pack-name(); }
                                 }
                                 Rectangle {
                                     x: rename-input.x; y: parent.height - 2px;
                                     width: rename-input.width; height: 1px;
-                                    background: Theme.control-border;
+                                    background: root.metadata-error != "" ? Theme.wrong-ink : rename-input.has-focus ? Theme.focus : Theme.control-border;
                                 }
                             }
                         }
-                        if root.name-editing : IconButton { glyph: @image-url("../assets/check_mark.svg"); label: @tr("保存知识包名称"); borderless: true; activated => { root.save-pack-name(); } }
+                        if root.name-editing : MetadataActions {
+                            cancel-label: @tr("取消重命名"); save-label: @tr("保存知识包名称");
+                            enabled: !root.action-pending;
+                            cancel => { root.finish-metadata-edit(); }
+                            save => { root.save-pack-name(); }
+                        }
                     }
                     if root.current-tab == 1 || root.editor-visible : Text { text: root.current-tab == 1 ? @tr("设置") : root.editor-title; font-size: 20px; font-weight: 600; color: Theme.ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                     if root.library-visible && !root.has-selection : Text { text: @tr("还没有知识包"); font-size: root.title-size; font-weight: 600; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
                     pack-actions := ActionMenu {
-                        visible: root.library-visible && root.has-selection;
+                        visible: root.library-visible && root.has-selection && !root.name-editing;
                         width: self.visible ? 32px : 0px; height: self.visible ? 32px : 0px;
                         y: (parent.height - self.height) / 2;
                         label: @tr("知识包操作"); destructive-last: true;
@@ -730,8 +938,8 @@ export component MainWindow inherits DesktopWindow {
                             else { root.animate-delete-confirmation = self.pointer-selection; root.delete-pack(); }
                         }
                     }
-                    if root.library-visible && root.has-selection : Rectangle { min-width: 0px; horizontal-stretch: 1; }
-                    if root.matrix-visible : DesktopButton {
+                    if root.library-visible && root.has-selection && !root.name-editing : Rectangle { min-width: 0px; horizontal-stretch: 1; }
+                    if root.matrix-visible && !root.name-editing : DesktopButton {
                         text: @tr("新增题目"); glyph: @image-url("../assets/add.svg"); primary: true;
                         min-width: self.preferred-width; y: (parent.height - self.height) / 2;
                         enabled: !root.editing && !root.action-pending;
@@ -756,17 +964,25 @@ export component MainWindow inherits DesktopWindow {
                         text: @tr("保存"); center-label: true; primary: true;
                         enabled: self.visible && !root.editor-image-loading && !root.action-pending;
                         activated => { root.save-editor(); }
+                        private property <string> shortcut: @keys(Control + S).to-string();
+                        if self.enabled && !MathInputState.open : Tooltip { text: @markdown("\{editor-save.shortcut}"); }
                     }
                 }
+                if root.name-editing && root.metadata-error != "" : MetadataError { text: root.metadata-error; }
                 HorizontalLayout {
                     visible: root.library-visible && root.has-selection;
                     height: self.visible ? 22px : 0px; spacing: 8px;
-                    if root.show-pack-tags && root.selected-tag != "" : Rectangle {
+                    if root.show-pack-tags && root.selected-tag != "" && !root.tag-editing : Rectangle {
                         width: min(100px, title-tag.preferred-width + 14px); height: 20px; y: 1px;
                         border-radius: 4px; background: Theme.soft;
                         title-tag := Text { x: 7px; width: parent.width - 14px; height: parent.height; text: root.selected-tag; font-size: 11px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                        if title-tag.preferred-width > title-tag.width : Tooltip { text: @markdown("\{root.selected-tag}"); }
                     }
-                    Text { text: root.selected-card-count; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Text {
+                        text: root.cards.length == 0 ? @tr("这个知识包还没有题目。") : root.selected-card-count;
+                        color: Theme.muted; font-size: 12px; vertical-alignment: center;
+                        accessible-role: text; accessible-label: self.text;
+                    }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.editor-visible : EditorModeSwitch {
@@ -774,8 +990,19 @@ export component MainWindow inherits DesktopWindow {
                     enabled: !root.card-delete-pending;
                     choose(index) => { root.set-editor-answer-mode(index); }
                 }
-                if root.library-visible && root.has-selection : VerticalLayout {
+                if root.library-visible && root.has-selection : metadata := VerticalLayout {
                     spacing: 6px;
+                    private property <bool> editing-active: root.metadata-editing;
+                    private property <bool> return-to-disclosure;
+                    changed editing-active => {
+                        if !self.editing-active {
+                            if !root.action-pending && !root.editor-visible {
+                                if self.return-to-disclosure { description-disclosure.focus(); }
+                                else { pack-actions.focus(); }
+                            }
+                            self.return-to-disclosure = false;
+                        }
+                    }
                     if root.tag-editing : HorizontalLayout {
                         height: 36px; spacing: 8px;
                         Text { text: @tr("标签"); color: Theme.muted; font-size: 13px; width: 36px; vertical-alignment: center; }
@@ -785,28 +1012,33 @@ export component MainWindow inherits DesktopWindow {
                                 width: parent.width; height: parent.height;
                                 private property <int> restore-focus: root.draft-focus-request;
                                 forward-focus: tag-input;
-                                init => { tag-input.focus(); }
+                                init => { tag-input.focus(); tag-input.select-all(); }
                                 changed restore-focus => { tag-input.focus(); }
-                                capture-key-pressed(event) => { if event.text == Key.Escape { root.tag-editing = false; root.metadata-error = ""; return accept; } return reject; }
-                                tag-input := LineEdit { width: parent.width; height: parent.height; text <=> root.tag-draft; placeholder-text: @tr("留空不显示"); accessible-label: @tr("知识包标签"); accepted => { root.save-pack-tag(); } }
+                                tag-input := LineEdit {
+                                    width: parent.width; height: parent.height; text <=> root.tag-draft;
+                                    placeholder-text: @tr("留空不显示"); accessible-label: @tr("知识包标签");
+                                    edited(value) => { root.metadata-error = ""; }
+                                    accepted => { root.save-pack-tag(); }
+                                }
                             }
                         }
-                        IconButton { glyph: @image-url("../assets/cross_mark.svg"); label: @tr("取消标签编辑"); borderless: true; activated => { root.tag-editing = false; root.metadata-error = ""; } }
-                        IconButton {
-                            glyph: @image-url("../assets/check_mark.svg");
-                            label: @tr("保存知识包标签"); borderless: true;
-                            enabled: !root.name-editing && !root.description-editing && !root.action-pending;
-                            activated => { root.save-pack-tag(); }
+                        MetadataActions {
+                            cancel-label: @tr("取消标签编辑"); save-label: @tr("保存知识包标签");
+                            enabled: !root.action-pending;
+                            cancel => { root.finish-metadata-edit(); }
+                            save => { root.save-pack-tag(); }
                         }
                     }
+                    if root.tag-editing && root.metadata-error != "" : MetadataError { text: root.metadata-error; }
                     HorizontalLayout {
                         height: 32px; spacing: 8px;
-                        Disclosure {
+                        description-disclosure := Disclosure {
                             height: 32px; horizontal-stretch: 1;
                             label: @tr("介绍"); font-size: 13px; font-weight: 500;
                             summary: root.description-expanded ? "" : root.selected-description-summary == "" ? @tr("尚未添加介绍") : root.selected-description-summary;
                             expanded: root.description-expanded;
                             enabled: !root.editing && !root.action-pending;
+                            navigate(key) => { return description-scroll.scroll-key(key); }
                             activated => {
                                 root.animate-description = self.pointer-activation;
                                 root.description-expanded = !root.description-expanded;
@@ -817,57 +1049,54 @@ export component MainWindow inherits DesktopWindow {
                             accessible-label: root.selected-description == "" ? @tr("添加知识包介绍") : @tr("编辑知识包介绍");
                             glyph: @image-url("../assets/edit.svg");
                             enabled: !root.editing && !root.action-pending;
-                            activated => { root.begin-description-edit(); }
-                        }
-                    }
-                    if !root.description-editing && (root.description-expanded || root.description-progress > 0) : Rectangle {
-                        private property <length> expanded-height: min(clamp(root.viewport-height - 410px, 64px, 156px), max(56px, description-text.preferred-height + 24px));
-                        height: root.description-progress * self.expanded-height;
-                        clip: true; border-radius: 6px; background: Theme.soft;
-                        description-scroll := ScrollView {
-                            x: 12px; y: 12px;
-                            width: parent.width - 24px; height: parent.expanded-height - 24px;
-                            horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
-                            content-height: max(self.visible-height, description-text.preferred-height);
-                            description-text := Text {
-                                x: 0px; y: 0px; width: max(0px, description-scroll.visible-width - 14px);
-                                height: self.preferred-height;
-                                text: root.selected-description == "" ? @tr("说明内容范围、适用对象与必要约定。") : root.selected-description;
-                                color: root.selected-description == "" ? Theme.muted : Theme.ink;
-                                font-size: 13px; horizontal-alignment: left; wrap: word-wrap;
+                            activated => {
+                                root.begin-description-edit();
+                                metadata.return-to-disclosure = root.description-editing;
                             }
                         }
                     }
-                    description-focus := FocusScope {
-                        visible: root.description-editing;
+                    description-panel := Rectangle {
+                        visible: !root.description-editing && (root.description-expanded || root.description-progress > 0);
+                        private property <length> expanded-height: min(clamp(root.viewport-height - 410px, 64px, 156px), max(56px, description-scroll.text-height + 24px));
+                        height: root.description-progress * self.expanded-height;
+                        clip: true; border-radius: 6px; background: Theme.soft;
+                        description-scroll := ScrollableText {
+                            x: 12px; y: 12px;
+                            width: parent.width - 24px; height: parent.expanded-height - 24px;
+                            value: !parent.visible ? "" : root.selected-description == "" ? @tr("说明内容范围、适用对象与必要约定。") : root.selected-description;
+                            ink: root.selected-description == "" ? Theme.muted : Theme.ink;
+                            text-size: 13px; tab-stop: false;
+                        }
+                    }
+                    if root.description-editing : FocusScope {
                         private property <int> restore-focus: root.draft-focus-request;
-                        height: root.description-editing ? 96px : 0px;
+                        height: 96px;
                         forward-focus: description-input;
-                        init => { if self.visible { description-input.focus(); } }
-                        changed visible => { if self.visible { description-input.focus(); } }
-                        changed restore-focus => { if self.visible { description-input.focus(); } }
+                        init => { description-input.focus(); }
+                        changed restore-focus => { description-input.focus(); }
                         capture-key-pressed(event) => {
-                            if event.text == Key.Escape { root.description-editing = false; return accept; }
                             if event.text == Key.Return && event.modifiers.control { root.save-pack-description(); return accept; }
                             return reject;
                         }
                         description-input := TextEdit {
                             width: parent.width; height: parent.height;
                             text <=> root.description-draft;
+                            edited(value) => { root.metadata-error = ""; }
                             placeholder-text: @tr("说明内容范围、适用对象与必要约定。");
                             accessible-label: @tr("知识包介绍");
                         }
                     }
+                    if root.description-editing && root.metadata-error != "" : MetadataError { text: root.metadata-error; }
                     if root.description-editing : HorizontalLayout {
                         height: 36px; spacing: 4px;
                         Rectangle { horizontal-stretch: 1; background: transparent; }
-                        IconButton { glyph: @image-url("../assets/cross_mark.svg"); label: @tr("取消介绍编辑"); activated => { root.description-editing = false; } }
-                        IconButton { glyph: @image-url("../assets/check_mark.svg"); label: @tr("保存知识包介绍"); activated => { root.save-pack-description(); } }
+                        MetadataActions {
+                            cancel-label: @tr("取消介绍编辑"); save-label: @tr("保存知识包介绍");
+                            enabled: !root.action-pending;
+                            cancel => { root.finish-metadata-edit(); }
+                            save => { root.save-pack-description(); }
+                        }
                     }
-                }
-                if root.metadata-error != "" && (root.name-editing || root.description-editing || root.tag-editing) : Text {
-                    text: root.metadata-error; color: Theme.wrong-ink; font-size: 12px; wrap: word-wrap;
-                    accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
                 }
             }
             workspace := Rectangle {
@@ -893,10 +1122,17 @@ export component MainWindow inherits DesktopWindow {
                             background: Theme.soft; border-radius: 5px;
                             HorizontalLayout {
                                 width: question-list.visible-width; height: parent.height; spacing: 0px;
-                                ParticipationCheck { width: root.participation-column; checked: root.selected-enabled; partial: root.selection-partial; label: @tr("全部参与"); enabled: root.matrix-visible && !root.editing && !root.action-pending; toggled(value) => { root.toggle-all-cards(value); } }
-                                Rectangle { horizontal-stretch: 1; Text { x: 10px; width: parent.width - 10px; height: parent.height; text: @tr("提示"); font-size: 12px; color: Theme.muted; vertical-alignment: center; } }
-                                Rectangle { width: root.answer-column; Text { x: 17px; width: parent.width - 17px; height: parent.height; text: @tr("答案"); font-size: 12px; color: Theme.muted; vertical-alignment: center; } }
-                                AnswerModeMenu { width: root.mode-column; height: parent.height; selection: root.uniform-answer-mode; options: root.answer-mode-labels; bulk: true; label: @tr("统一题型"); choice-available: root.all-choice-available; judgment-available: root.all-judgment-available; enabled: root.matrix-visible && !root.knowledge-only && !root.editing && !root.action-pending; choose(index) => { root.set-all-answer-modes(index); } }
+                                ParticipationCheck {
+                                    width: root.participation-column;
+                                    checked: root.selected-enabled; partial: root.selection-partial;
+                                    label: root.selected-enabled ? @tr("取消全部参与") : @tr("全部参与");
+                                    accessible-label: @tr("全部参与");
+                                    enabled: root.matrix-visible && !root.editing && !root.action-pending;
+                                    toggled(value) => { root.toggle-all-cards(value); }
+                                }
+                                Rectangle { horizontal-stretch: 1; Text { x: 10px; width: parent.width - 10px; height: parent.height; text: root.answer-column == 0px ? @tr("知识点") : @tr("提示"); font-size: 12px; color: Theme.muted; vertical-alignment: center; } }
+                                if root.answer-column > 0px : Rectangle { width: root.answer-column; Text { x: 17px; width: parent.width - 17px; height: parent.height; text: root.knowledge-only ? @tr("答案（只读）") : @tr("答案"); font-size: 12px; color: Theme.muted; vertical-alignment: center; } }
+                                if !root.knowledge-only : AnswerModeMenu { width: root.mode-column; height: parent.height; selection: root.uniform-answer-mode; options: root.answer-mode-labels; bulk: true; label: @tr("统一题型"); choice-available: root.all-choice-available; judgment-available: root.all-judgment-available; enabled: root.matrix-visible && !root.editing && !root.action-pending; choose(index) => { root.set-all-answer-modes(index); } }
                                 Rectangle { width: 32px; }
                             }
                         }
@@ -942,20 +1178,36 @@ export component MainWindow inherits DesktopWindow {
                                             activated => { editor-entrance.play(self.pointer-activation); root.edit-card(index); }
                                         }
                                         Rectangle {
-                                            width: root.answer-column;
+                                            visible: !root.knowledge-only || card.answer != "";
+                                            width: self.visible ? root.answer-column : 0px;
                                             quick-answer := QuickAnswer {
                                                 y: (parent.height - self.height) / 2; width: parent.width;
                                                 height: self.preferred-height;
                                                 identity: card.pack-id + "/" + card.id;
-                                                mode: card.answer-mode; value: card.quick-answer; preview: card.answer-preview;
+                                                // The read-only answer follows the displayed fact. The mode menu keeps the saved quiz type.
+                                                mode: root.knowledge-only ? 0 : card.answer-mode; value: card.quick-answer; preview: card.answer-preview;
                                                 truth: card.truth; options: root.quick-options; label: card.prompt;
-                                                enabled: !root.editing && !root.action-pending;
-                                                save(input) => { return root.save-quick-answer(card.pack-id, card.id, input); }
+                                                enabled: !root.knowledge-only && !root.editing && !root.action-pending;
+                                                dirty: root.quick-dirty && root.quick-pack == card.pack-id && root.quick-card == card.id;
+                                                pending-input: root.quick-input; input-error: root.quick-error; focus-request: root.quick-focus;
+                                                stage(input) => {
+                                                    if !self.dirty && !root.commit-quick() { return false; }
+                                                    if input == card.quick-answer { root.cancel-quick(); return true; }
+                                                    if !self.dirty { root.begin-quick-answer(card.pack-id, card.id); }
+                                                    root.quick-pack = card.pack-id;
+                                                    root.quick-card = card.id;
+                                                    root.quick-scroll-y = root.question-scroll-y;
+                                                    root.quick-input = input;
+                                                    root.quick-error = "";
+                                                    return true;
+                                                }
+                                                commit => { root.commit-quick(); }
+                                                cancel => { root.cancel-quick(); }
                                                 prepare-options => { root.prepare-quick-options(card.pack-id, card.id); }
                                                 choose(option) => { return root.choose-quick-answer(card.pack-id, card.id, card.answer-mode, option); }
                                             }
                                         }
-                                        AnswerModeMenu { y: (parent.height - self.height) / 2; width: root.mode-column; options: root.answer-mode-labels; selection: card.answer-mode; label: @tr("题型") + "：" + card.prompt; choice-available: card.choice-available; judgment-available: card.judgment-available; enabled: !root.knowledge-only && !root.editing && !root.action-pending; choose(mode) => { root.set-card-answer-mode(index, mode); } }
+                                        if !root.knowledge-only : AnswerModeMenu { y: (parent.height - self.height) / 2; width: root.mode-column; options: root.answer-mode-labels; selection: card.answer-mode; label: @tr("题型") + "：" + card.prompt; choice-available: card.choice-available; judgment-available: card.judgment-available; enabled: !root.editing && !root.action-pending; choose(mode) => { root.set-card-answer-mode(index, mode); } }
                                         ActionMenu {
                                             y: (parent.height - self.height) / 2; label: @tr("题目操作") + "：" + card.prompt;
                                             options: [@tr("编辑"), @tr("删除")]; destructive-last: true; enabled: !root.editing && !root.action-pending;
@@ -969,9 +1221,12 @@ export component MainWindow inherits DesktopWindow {
                             }
                             if root.library-visible && !root.editing && !root.matrix-visible : VerticalLayout {
                                 y: root.has-selection ? 6px : 0px; width: parent.width; height: self.preferred-height; spacing: 12px;
-                                if root.has-selection : Text {
-                                    text: @tr("这个知识包还没有题目。");
-                                    color: Theme.muted; font-size: 14px; wrap: word-wrap;
+                                Text {
+                                    text: !root.has-selection ? @tr("写下第一组提示和答案，或导入已有的 JSON 知识包。")
+                                        : root.packs[root.selected-index].participating ? @tr("新题会自动参与练习。")
+                                        : @tr("添加题目后，在左侧开启这个知识包即可练习。");
+                                    color: Theme.muted; font-size: 13px; wrap: word-wrap;
+                                    accessible-role: text; accessible-label: self.text;
                                 }
                                 HorizontalLayout {
                                     height: 32px; spacing: 8px;
@@ -993,14 +1248,14 @@ export component MainWindow inherits DesktopWindow {
                                 }
                             }
                             if root.current-tab == 0 && root.editor-visible : ScrollView {
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: self.visible-width;
                                 opacity: editor-entrance.alpha;
                                 private property <float> viewport-top: self.absolute-position.y / 1px;
                                 changed viewport-top => { root.math-viewport-top = self.viewport-top; }
                                 changed height => { root.math-viewport-height = self.height / 1px; }
                                 init => { root.math-viewport-top = self.viewport-top; root.math-viewport-height = self.height / 1px; }
                                 width: parent.width; height: parent.height;
-                                horizontal-scrollbar-policy: always-off;
-                                content-width: self.visible-width;
                                 content-y <=> root.editor-scroll-y;
                                 VerticalLayout {
                                     width: parent.width;
@@ -1009,12 +1264,27 @@ export component MainWindow inherits DesktopWindow {
                                     // Keep short forms compact inside the scroll viewport.
                                     alignment: start;
                                     if root.editor-new-pack : Text { text: @tr("知识包名称"); color: Theme.muted; font-size: 12px; }
-                                    if root.editor-new-pack : LineEdit { text <=> root.editor-pack-name; }
-                                    Text { text: @tr("题面图片（可选）"); color: Theme.muted; font-size: 12px; }
+                                    if root.editor-new-pack : LineEdit {
+                                        text <=> root.editor-pack-name;
+                                        accessible-label: @tr("知识包名称");
+                                        private property <int> restore-focus: root.pack-name-focus-request;
+                                        init => { if root.math-active-field < 0 && !root.action-pending { self.focus(); } }
+                                        changed restore-focus => { self.focus(); }
+                                        edited => { root.editor-error = ""; }
+                                        accepted => {
+                                            root.activate-content(root.editor-answer-mode == 2 ? 4 : 0);
+                                            root.restore-draft-focus();
+                                        }
+                                    }
+                                    if root.editor-new-pack && root.editor-error-area == EditorErrorArea.name && root.editor-error != "" : Text {
+                                        text: root.editor-error; color: Theme.wrong-ink; font-size: 12px; wrap: word-wrap;
+                                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                                    }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Button { text: root.editor-image-loading ? @tr("正在处理图片…") : root.editor-picture-width > 0 ? @tr("更换图片") : @tr("添加图片"); enabled: !root.editor-image-loading; clicked => { root.choose-question-image(); } }
                                         if root.editor-has-image : DesktopButton { text: @tr("移除图片"); destructive: true; enabled: !root.editor-image-loading; activated => { root.remove-question-image(); } }
+                                        if !root.editor-has-image : Text { text: @tr("也可拖入 PNG 或 JPEG 图片"); color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 0; }
                                         Rectangle { horizontal-stretch: 1; background: transparent; }
                                     }
                                     if root.editor-picture-width > 0 : QuestionPicture {
@@ -1026,13 +1296,18 @@ export component MainWindow inherits DesktopWindow {
                                     }
                                     ContentForm {
                                         focus-request: root.draft-focus-request;
+                                        viewport-height: root.math-viewport-height * 1px;
+                                        invalid-field: root.editor-error-field;
+                                        field-error: root.editor-error-area == EditorErrorArea.field ? root.editor-error : "";
+                                        pick-error: root.editor-error-area == EditorErrorArea.pick ? root.editor-error : "";
+                                        pick-focus-request: root.editor-pick-focus-request;
                                         functions: root.math-functions;
                                         symbols: root.math-symbols;
                                         fields: root.editor-fields;
                                         answer-mode: root.editor-answer-mode;
                                         correct-choice: root.editor-correct-choice;
                                         truth-choice: root.editor-truth-choice;
-                                        choice-changed(index) => { root.editor-correct-choice = index; }
+                                        choice-changed(index) => { root.editor-correct-choice = index; root.editor-error = ""; }
                                         truth-changed(value) => { root.select-truth(value); }
                                         active-field: root.math-active-field;
                                         active-preview: root.math-preview;
@@ -1063,8 +1338,35 @@ export component MainWindow inherits DesktopWindow {
                                         resize-grid(rows, columns) => { root.resize-math-grid(rows, columns); }
                                         canvas-layout(x,y,scale) => { root.math-canvas-left = x; root.math-canvas-top = y; root.math-canvas-scale = scale; }
                                     }
-                                    if root.editor-answer-mode == 0 : Disclosure { label: @tr("其他正确写法"); expanded: root.editor-extra; activated => { root.editor-extra = !root.editor-extra; } }
-                                    if root.editor-answer-mode == 0 && root.editor-extra : TextEdit { height: 64px; vertical-stretch: 0; text <=> root.editor-aliases; }
+                                    if root.editor-answer-mode == 0 : Disclosure {
+                                        label: @tr("其他正确写法");
+                                        summary: root.editor-extra ? @tr("每行填写一种写法") : "";
+                                        expanded: root.editor-extra;
+                                        activated => { root.toggle-editor-aliases(); }
+                                    }
+                                    if root.editor-answer-mode == 0 && root.editor-extra : TextEdit {
+                                        height: 64px; vertical-stretch: 0; text <=> root.editor-aliases;
+                                        accessible-label: @tr("其他正确写法");
+                                        private property <int> restore-focus: root.alias-focus-request;
+                                        function reveal-aliases() {
+                                            if self.has-focus { MathInputState.reveal(self.absolute-position.y / 1px, self.height / 1px); }
+                                        }
+                                        init => {
+                                            if root.focus-new-aliases {
+                                                root.focus-new-aliases = false;
+                                                self.focus();
+                                                self.reveal-aliases();
+                                            }
+                                        }
+                                        changed restore-focus => { self.focus(); self.reveal-aliases(); }
+                                        changed has-focus => {
+                                            // The previous answer field stays active while aliases have the caret.
+                                            root.resume-aliases = !self.has-focus && root.leave-pending;
+                                            self.reveal-aliases();
+                                        }
+                                        changed y => { self.reveal-aliases(); }
+                                        edited => { root.editor-error = ""; }
+                                    }
                                 }
                             }
                             settings-page := SettingsPage {
@@ -1093,14 +1395,15 @@ export component MainWindow inherits DesktopWindow {
                                 choose-feedback(index) => { root.choose-feedback(index); }
                                 choose-knowledge-duration(index) => { root.choose-knowledge-duration(index); }
                                 choose-pause(index) => { root.choose-pause(index); }
-                                set-interval(value) => { root.set-interval(value); }
-                                set-feedback(value) => { root.set-feedback(value); }
-                                set-knowledge-duration(value) => { root.set-knowledge-duration(value); }
-                                set-pause(value) => { root.set-pause(value); }
+                                set-interval(value) => { return root.set-interval(value); }
+                                set-feedback(value) => { return root.set-feedback(value); }
+                                set-knowledge-duration(value) => { return root.set-knowledge-duration(value); }
+                                set-pause(value) => { return root.set-pause(value); }
                                 set-autostart(value) => { root.set-autostart(value); }
                                 set-quiet-enabled(value) => { root.set-quiet-enabled(value); }
                                 set-quiet-range(start, end) => { root.set-quiet-range(start, end); }
                                 edit-quiet-range(start, end) => { root.edit-quiet-range(start, end); }
+                                discard-quiet-range => { root.discard-quiet-range(); }
                                 set-corner(value) => { root.set-corner(value); }
                                 set-card-locked(value) => { root.set-card-locked(value); }
                                 reset-card-size => { root.reset-card-size(); }
@@ -1119,12 +1422,11 @@ export component MainWindow inherits DesktopWindow {
                 preferred-height: transfer-actions.preferred-height;
                 transfer-actions := HorizontalLayout {
                     padding: 6px; padding-left: 12px; spacing: 4px;
-                    Text {
-                        text: root.pack-transfer-message;
-                        color: root.pack-transfer-failed ? Theme.wrong-ink : Theme.muted;
-                        wrap: word-wrap; font-size: 12px; vertical-alignment: center;
-                        horizontal-stretch: 1; min-width: 0px;
-                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                    ScrollableText {
+                        value: root.pack-transfer-message;
+                        ink: root.pack-transfer-failed ? Theme.wrong-ink : Theme.muted;
+                        horizontal-stretch: 1; height-limit: root.viewport-height < 540px ? 48px : 80px;
+                        accessible-live-region: polite;
                     }
                     if root.pack-transfer-failed : DesktopButton {
                         text: @tr("重试"); min-width: self.preferred-width;
@@ -1140,13 +1442,15 @@ export component MainWindow inherits DesktopWindow {
                     }
                 }
             }
-            if root.message != "" : Text {
-                text: root.message; color: root.message-is-error ? Theme.wrong-ink : Theme.muted; wrap: word-wrap; font-size: 12px;
-                accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+            if root.message != "" && !(root.message-is-error && (root.import-pending || root.delete-pending || root.card-delete-pending)) : ScrollableText {
+                value: root.message; ink: root.message-is-error ? Theme.wrong-ink : Theme.muted;
+                height-limit: root.viewport-height < 540px ? 48px : 80px;
+                accessible-live-region: polite;
             }
-            if root.editor-visible && root.editor-error != "" : Text {
-                text: root.editor-error; color: Theme.wrong-ink; wrap: word-wrap; font-size: 12px;
-                accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+            if root.editor-visible && root.editor-notice != "" : ScrollableText {
+                value: root.editor-notice; ink: Theme.wrong-ink;
+                height-limit: root.viewport-height < 540px ? 48px : 80px;
+                accessible-live-region: polite;
             }
             if !root.editor-visible || root.titlebar-height > 0px : VerticalLayout {
                 vertical-stretch: 0;
@@ -1162,7 +1466,29 @@ export component MainWindow inherits DesktopWindow {
                         enabled: !root.editing && !root.action-pending;
                         choose(knowledge) => { if knowledge != root.knowledge-only { root.toggle-knowledge-mode(); } }
                     }
-                    Rectangle { min-width: 0px; horizontal-stretch: 1; }
+                    Rectangle {
+                        min-width: 0px; horizontal-stretch: 1;
+                        if !root.editor-visible && root.participation-summary != "" && (root.can-practice || root.matrix-visible) : Rectangle {
+                            private property <bool> stacked: root.can-practice && line.preferred-width > self.width;
+                            line := Text {
+                                visible: !parent.stacked;
+                                width: parent.width; height: parent.height;
+                                horizontal-alignment: right; vertical-alignment: center;
+                                font-size: 12px; color: Theme.muted;
+                                text: root.can-practice ? root.manual-hint + "  ·  " + root.reminder-status
+                                    : @tr("勾选题目即可参与练习");
+                                accessible-role: text; accessible-label: self.text;
+                            }
+                            Text {
+                                visible: parent.stacked;
+                                width: parent.width; height: parent.height;
+                                horizontal-alignment: right; vertical-alignment: center;
+                                font-size: 12px; color: Theme.muted; overflow: elide;
+                                text: root.manual-hint + "\n" + root.reminder-status;
+                                accessible-role: text; accessible-label: self.text;
+                            }
+                        }
+                    }
                     if root.titlebar-height == 0px : IconButton {
                         glyph: root.leading-action.glyph; label: root.leading-action.label;
                         borderless: true; enabled: root.footer-actions-enabled;
@@ -1185,11 +1511,20 @@ export component MainWindow inherits DesktopWindow {
         confirmed => { root.confirm-delete(); }
         cancelled => { root.cancel-delete(); }
     }
+    ConfirmationDialog {
+        y: root.titlebar-height; width: root.width; height: root.height - self.y;
+        opened: root.judgment-confirmation != "" && !root.leave-pending; title: @tr("同步答案");
+        message: root.judgment-confirmation; caution: true;
+        alternate-label: @tr("同步答案"); confirm-label: @tr("保留原答案");
+        confirmed => { root.resolve-judgment(0); }
+        alternate => { root.resolve-judgment(1); }
+        cancelled => { root.resolve-judgment(-1); }
+    }
     card-delete-dialog := ConfirmationDialog {
         y: root.titlebar-height; width: root.width; height: root.height - self.y;
         opened: root.card-delete-pending && !root.leave-pending; title: @tr("删除题目");
         animate-opening: root.animate-delete-confirmation;
-        message: root.card-delete-prompt + "\n\n" + @tr("删除这道题及其练习设置？此操作无法撤销。");
+        message: @tr("删除这道题及其练习进度？此操作无法撤销。") + "\n\n" + root.card-delete-prompt;
         error: root.message-is-error ? root.message : "";
         confirmed => { root.confirm-card-delete(); }
         cancelled => { root.cancel-card-delete(); }

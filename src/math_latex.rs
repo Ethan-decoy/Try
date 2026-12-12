@@ -94,6 +94,14 @@ pub fn validate(tex: &str) -> Result<(), String> {
     if tex.trim().is_empty() || tex.chars().count() > MAX_FORMULA_CHARS {
         return Err(tr!("公式须为 1 至 1000 个字符。").into());
     }
+    // SMI preserves edited operator bases and their explicit limit placement.
+    // The display parser has no mathop node. Only accept a complete SMI
+    // expression that actually round-trips with this operator.
+    if tex.contains(r"\mathop")
+        && crate::math_structure::canonical(tex).is_some_and(|s| s.contains(r"\mathop{"))
+    {
+        return Ok(());
+    }
     latex_rust::parse(&compatible_latex(tex))
         .map(|_| ())
         .map_err(|error| tr!("公式暂时无法识别：{error}", error = error))

@@ -87,10 +87,15 @@ fn run(
             return Err(error);
         }
     };
+    // The helper may have exited after restoring only part of this profile.
+    // Check under its data lock, before even loading or migrating state.json.
+    r#try::update_install::verify_startup(&store)?;
     *logger = r#try::diagnostics::initialize(&directory, diagnostics);
     log::info!(target: "try::main", "event=launch_requested background={background} practice={practice}");
-    let library = store.load()?;
-    let floating = std::rc::Rc::new(floating_window::FloatingWindow::new(&library.settings));
+    let library = r#try::library_session::LibrarySession::open(store)?;
+    let floating = std::rc::Rc::new(floating_window::FloatingWindow::new(
+        &library.borrow().settings,
+    ));
     let window_hook = floating.clone();
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -98,7 +103,7 @@ fn run(
         .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
         .select()
         .map_err(|error| error.to_string())?;
-    let app = app::App::new(store, library, floating)?;
+    let app = app::App::from_session(library, floating)?;
     app.start(background || practice)?;
     #[cfg(target_os = "windows")]
     let _instance = {

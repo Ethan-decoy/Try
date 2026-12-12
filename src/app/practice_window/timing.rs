@@ -3,40 +3,51 @@ use super::*;
 use std::time::Instant;
 
 #[derive(Default)]
-pub(in crate::app) struct CloseCountdown {
-    deadline: Option<Instant>,
-    remaining: Option<Duration>,
+pub(in crate::app) enum CloseCountdown {
+    #[default]
+    Idle,
+    Running(Instant),
+    Paused(Duration),
 }
 
 impl CloseCountdown {
     fn arm(&mut self, now: Instant, duration: Duration) {
-        self.deadline = Some(now + duration);
-        self.remaining = None;
+        *self = Self::Running(now + duration);
     }
 
     fn pause(&mut self, now: Instant) {
-        if let Some(deadline) = self.deadline.take() {
-            self.remaining = Some(deadline.saturating_duration_since(now));
+        if let Self::Running(deadline) = self {
+            *self = Self::Paused(deadline.saturating_duration_since(now));
         }
     }
 
     fn resume(&mut self, now: Instant) -> Option<Duration> {
-        let remaining = self.remaining.take()?;
-        self.deadline = Some(now + remaining);
+        let Self::Paused(remaining) = *self else {
+            return None;
+        };
+        self.arm(now, remaining);
         Some(remaining)
     }
 
     fn cancel(&mut self) {
-        self.deadline = None;
-        self.remaining = None;
+        *self = Self::Idle;
     }
 }
 
-fn holds_card_open(session: &PracticeSession) -> bool {
-    session.window.get_context_menu_open() || session.window.get_resizing()
-}
-
 impl App {
+    fn holds_card_open(&self, session: &PracticeSession) -> bool {
+        self.image_preview.borrow().is_some()
+            || session.window.get_context_menu_open()
+            || session.window.get_resizing()
+    }
+
+    pub(in crate::app) fn sync_preview_hold(self: &Rc<Self>) {
+        let id = self.practice.borrow().as_ref().map(|s| s.diagnostic_id);
+        if let Some(id) = id {
+            self.update_card_close_hold(id);
+        }
+    }
+
     pub(in crate::app) fn cancel_card_close(&self) {
         self.card_close_timer.stop();
         if let Some(session) = self.practice.borrow_mut().as_mut() {
@@ -50,6 +61,11 @@ impl App {
             let Some(session) = practice.as_mut() else {
                 return;
             };
+            if !session.prepared.knowledge_only
+                && session.phase != (PracticePhase::Feedback { correct: true })
+            {
+                return;
+            }
             let library = self.library.borrow();
             let seconds = if session.prepared.knowledge_only {
                 library.settings.knowledge_seconds
@@ -74,7 +90,7 @@ impl App {
             else {
                 return;
             };
-            if holds_card_open(session) {
+            if self.holds_card_open(session) {
                 session.close_countdown.pause(Instant::now());
                 self.card_close_timer.stop();
                 None
@@ -93,7 +109,7 @@ impl App {
             .borrow()
             .as_ref()
             .filter(|session| session.diagnostic_id == id)
-            .is_some_and(holds_card_open);
+            .is_some_and(|session| self.holds_card_open(session));
         if held {
             self.update_card_close_hold(id);
             return;
@@ -109,7 +125,10 @@ impl App {
                         .borrow()
                         .as_ref()
                         .filter(|session| session.diagnostic_id == id)
-                        .map(holds_card_open);
+                        .filter(|session| {
+                            matches!(session.close_countdown, CloseCountdown::Running(_))
+                        })
+                        .map(|session| app.holds_card_open(session));
                     match state {
                         Some(true) => app.update_card_close_hold(id),
                         Some(false) => app.dismiss_practice(id),

@@ -5,6 +5,14 @@ use super::super::settings::{
 };
 use super::super::*;
 
+fn card_total(count: usize) -> String {
+    if count == 1 {
+        tr!("1 道题").to_owned()
+    } else {
+        tr!("{p0} 道题", p0 = count)
+    }
+}
+
 impl App {
     pub(in crate::app) fn refresh(&self) {
         self.refresh_update_status();
@@ -36,7 +44,7 @@ impl App {
         };
         self.tray.set_reminders_enabled(pause_minutes == 0);
         self.tray.set_can_practice(count > 0);
-        self.tray.set_knowledge_only(self.knowledge_only.get());
+        self.tray.set_knowledge_only(self.knowledge_only());
         self.tray.set_pause_minutes(pause_minutes);
         self.tray.set_pause_title(match &pause_end {
             Some(end) => tr!("暂离至 {p0}", p0 = end).into(),
@@ -52,6 +60,9 @@ impl App {
     }
 
     pub(super) fn refresh_library_view(&self, window: &MainWindow, library: &Library) {
+        let mut active_packs = 0;
+        let mut active_cards = 0;
+        let mut has_cards = false;
         let rows = library
             .packs
             .iter()
@@ -59,18 +70,21 @@ impl App {
                 let participating = library.pack_enabled_card_count(pack);
                 let total = pack.cards.len();
                 let enabled = library.is_enabled(&pack.id);
+                has_cards |= total != 0;
+                if participating > 0 {
+                    active_packs += 1;
+                    active_cards += participating;
+                }
                 PackRow {
                     id: pack.id.clone().into(),
-                    name: pack.name.clone().into(),
+                    name: packs::single_line_label(&pack.name).into(),
                     tag: pack.tag.trim().into(),
                     participating: enabled,
                     has_cards: !pack.cards.is_empty(),
                     detail: if enabled && participating < total {
                         tr!("{p0} / {p1} 题", p0 = participating, p1 = total)
-                    } else if total == 1 {
-                        tr!("1 道题").to_owned()
                     } else {
-                        tr!("{p0} 道题", p0 = total)
+                        card_total(total)
                     }
                     .into(),
                 }
@@ -88,18 +102,16 @@ impl App {
         } else {
             window.set_packs(ModelRc::new(VecModel::from(rows)));
         }
-        window.set_participation_summary(
-            tr!(
-                "{p0} 个包 · {p1} 道题",
-                p0 = library
-                    .packs
-                    .iter()
-                    .filter(|pack| library.pack_enabled_card_count(pack) > 0)
-                    .count(),
-                p1 = library.enabled_card_count()
-            )
-            .into(),
-        );
+        let summary = match (active_packs, active_cards) {
+            (0, _) if !has_cards => String::new(),
+            (0, _) => tr!("尚未选择练习题").to_owned(),
+            (1, 1) => tr!("已选 1 个包 · 1 道题").to_owned(),
+            (1, n) => tr!("已选 1 个包 · {n} 道题", n = n),
+            (p, n) => tr!("已选 {p} 个包 · {n} 道题", p = p, n = n),
+        };
+        window.set_participation_summary(summary.into());
+        window.set_can_practice(active_cards > 0);
+        window.set_uses_menu_bar(cfg!(target_os = "macos"));
         let index = self
             .selected_pack
             .get()
@@ -107,6 +119,7 @@ impl App {
         self.selected_pack.set(index);
         window.set_selected_index(index as i32);
         window.set_has_selection(!library.packs.is_empty());
+        window.set_knowledge_only(library.settings.knowledge_only);
         if let Some(pack) = library.packs.get(index) {
             window.set_selected_name(pack.name.clone().into());
             window.set_selected_description(pack.description.clone().into());
@@ -122,15 +135,33 @@ impl App {
             let enabled = library.pack_enabled_card_count(pack);
             window.set_selected_enabled(!pack.cards.is_empty() && enabled == pack.cards.len());
             window.set_selection_partial(enabled > 0 && enabled < pack.cards.len());
-            window.set_selected_card_count(
+            let total = pack.cards.len();
+            let card_count = if total == 1 {
+                tr!("1 道题 · {enabled} 道参与", enabled = enabled)
+            } else {
                 tr!(
                     "{total} 道题 · {enabled} 道参与",
-                    total = pack.cards.len(),
+                    total = total,
                     enabled = enabled
                 )
-                .into(),
-            );
+            };
+            window.set_selected_card_count(card_count.into());
             let existing = window.get_cards();
+            // A participation change only touches checkboxes. Preserve the
+            // prepared text, formula thumbnails, active row and focus.
+            if self.rendered_pack.get() == Some(index) && existing.row_count() == pack.cards.len() {
+                for (i, card) in pack.cards.iter().enumerate() {
+                    let enabled =
+                        library.is_card_enabled(&pack.id, card.id.as_deref().unwrap_or_default());
+                    if let Some(mut row) = existing.row_data(i)
+                        && row.enabled != enabled
+                    {
+                        row.enabled = enabled;
+                        existing.set_row_data(i, row);
+                    }
+                }
+                return;
+            }
             let card_rows = pack
                 .cards
                 .iter()
@@ -138,7 +169,7 @@ impl App {
                 .map(|(index, card)| {
                     let mode =
                         library.card_answer_mode(&pack.id, card.id.as_deref().unwrap_or_default());
-                    let display = if self.knowledge_only.get() {
+                    let display = if library.settings.knowledge_only {
                         PreparedQuestion::knowledge(card)
                     } else {
                         let display_mode = if mode == AnswerMode::TrueFalse {
@@ -155,24 +186,10 @@ impl App {
                         tr!("图片题 {p0}", p0 = index + 1)
                     };
                     let source = display.prompt.latex.unwrap_or_default();
-                    let answer = if mode == AnswerMode::TrueFalse {
-                        if card
-                            .true_false
-                            .as_ref()
-                            .is_some_and(|statement| statement.is_true)
-                        {
-                            "✓".into()
-                        } else {
-                            "✕".into()
-                        }
-                    } else {
-                        card.answer.clone()
-                    };
-                    let answer_source = if mode == AnswerMode::TrueFalse {
-                        String::new()
-                    } else {
-                        card.answer_latex.clone().unwrap_or_default()
-                    };
+                    // A knowledge projection can include the answer in the
+                    // prompt. Never pair it with a hidden judgment's controls.
+                    let answer = display.answer.text;
+                    let answer_source = display.answer.latex.unwrap_or_default();
                     let cached = existing.row_data(index).filter(|row| {
                         row.prompt.as_str() == prompt
                             && row.formula_source.as_str() == source
@@ -183,7 +200,11 @@ impl App {
                         id: card.id.clone().unwrap_or_default().into(),
                         pack_id: pack.id.clone().into(),
                         prompt: prompt.into(),
-                        quick_answer: card.answer.clone().into(),
+                        quick_answer: if display.knowledge_only {
+                            answer.clone().into()
+                        } else {
+                            card.answer.clone().into()
+                        },
                         truth: card
                             .true_false
                             .as_ref()
@@ -198,9 +219,7 @@ impl App {
                         judgment_available: card.supports(AnswerMode::TrueFalse),
                         enabled: library
                             .is_card_enabled(&pack.id, card.id.as_deref().unwrap_or_default()),
-                        answer_mode: library
-                            .card_answer_mode(&pack.id, card.id.as_deref().unwrap_or_default())
-                            .index(),
+                        answer_mode: mode.index(),
                         formula_source: source.into(),
                         rendered: cached.as_ref().is_some_and(|row| row.rendered),
                         formula_scale: cached.as_ref().map_or(0.0, |row| row.formula_scale),
@@ -208,6 +227,9 @@ impl App {
                     }
                 })
                 .collect::<Vec<_>>();
+            // In View mode an equation may already contain its answer. If
+            // every row is complete, the prompt can use the full table width.
+            window.set_has_separate_answers(card_rows.iter().any(|row| !row.answer.is_empty()));
             let model = window.get_cards();
             if let Some(model) = model.as_any().downcast_ref::<VecModel<CardRow>>()
                 && model.row_count() == card_rows.len()
@@ -228,12 +250,15 @@ impl App {
             );
             window.set_all_choice_available(pack.supports(AnswerMode::MultipleChoice));
             window.set_all_judgment_available(pack.supports(AnswerMode::TrueFalse));
+            self.rendered_pack.set(Some(index));
         } else {
+            self.rendered_pack.set(None);
             window.set_selected_name("".into());
             window.set_selected_description("".into());
             window.set_selected_description_summary("".into());
             window.set_selected_tag("".into());
             window.set_selected_card_count("".into());
+            window.set_has_separate_answers(false);
             window.set_selected_enabled(false);
             window.set_selection_partial(false);
             window.set_cards(ModelRc::default());
@@ -242,7 +267,6 @@ impl App {
             window.set_all_choice_available(false);
             window.set_all_judgment_available(false);
         }
-        window.set_knowledge_only(self.knowledge_only.get());
     }
 
     fn refresh_settings_view(
@@ -269,6 +293,12 @@ impl App {
         window.set_pause_options(options);
         window.set_pause_selection(index);
         window.set_pause_minutes(pause_minutes);
+        window.set_reminder_status(match pause_end {
+            Some(end) => tr!("暂离至 {p0}", p0 = end).into(),
+            None if pause_minutes == -1 => tr!("提醒已暂停").into(),
+            None if cfg!(target_os = "macos") => tr!("收起窗口后开始计时").into(),
+            None => tr!("回到托盘后开始计时").into(),
+        });
         window.set_pause_detail(match pause_end {
             Some(end) => tr!("至 {p0}", p0 = end).into(),
             None if pause_minutes == -1 => tr!("等待恢复").into(),
@@ -283,6 +313,16 @@ impl App {
             window.set_quiet_start(format_time(quiet.start_minute).into());
             window.set_quiet_end(format_time(quiet.end_minute).into());
             window.set_quiet_time_error("".into());
+        } else if !window.get_quiet_time_error().is_empty()
+            && let Err(error) = QuietHours::from_text(
+                quiet.enabled,
+                &window.get_quiet_start(),
+                &window.get_quiet_end(),
+            )
+        {
+            // Translate only an existing validation error. Valid pending
+            // hours can still carry a write error that needs a retry.
+            window.set_quiet_time_error(error.into());
         }
         window.set_quiet_summary(
             format!(
@@ -339,15 +379,22 @@ impl App {
         window.set_import_pending(pending.is_some());
         if let Some(pack) = pending.as_ref() {
             let original = library.packs.iter().find(|item| item.id == pack.id);
-            let original_description = original
-                .map(|item| tr!("“{p0}”（{p1} 道题）", p0 = item.name, p1 = item.cards.len()))
-                .unwrap_or_else(|| pack.id.clone());
+            let current = original.map_or_else(
+                || pack.id.clone(),
+                |item| {
+                    format!(
+                        "{} · {}",
+                        packs::single_line_label(&item.name),
+                        card_total(item.cards.len())
+                    )
+                },
+            );
             window.set_import_description(
                 tr!(
-                    "已存在{original_description}。将用导入的“{p0}”（{p1} 道题）替换原内容。",
-                    p0 = pack.name,
-                    p1 = pack.cards.len(),
-                    original_description = original_description
+                    "当前　{current}\n导入　{incoming} · {total}\n\n替换会覆盖本地修改。移除的题目会失去练习进度，内容变化的题目可能需要重新练习。",
+                    current = current,
+                    incoming = packs::single_line_label(&pack.name),
+                    total = card_total(pack.cards.len())
                 )
                 .into(),
             );
@@ -360,9 +407,9 @@ impl App {
                 .and_then(|id| library.packs.iter().find(|pack| &pack.id == id))
                 .map(|pack| {
                     tr!(
-                        "删除“{name}”及其中的 {count} 道题？此操作无法撤销。",
-                        name = pack.name,
-                        count = pack.cards.len()
+                        "删除「{name}」及其练习进度？\n\n包内共 {total}。此操作无法撤销。",
+                        name = packs::single_line_label(&pack.name),
+                        total = card_total(pack.cards.len())
                     )
                 })
                 .unwrap_or_default()

@@ -27,13 +27,13 @@ impl App {
                 .flatten();
             app.defer_tray_action(move |app| match action {
                 PracticeAction::ExcludeQuestion => {
-                    let result = app.commit(|library| {
+                    let result = app.commit_preferences(|library| {
                         library.set_card_enabled(&key.pack_id, &key.card_id, false)
                     });
                     if result.is_ok() {
                         app.dismiss_practice(id);
                     }
-                    app.report(result, "");
+                    app.report_error(result);
                 }
                 PracticeAction::Pause => {
                     if [60, 120, 180].contains(&value) {
@@ -42,7 +42,7 @@ impl App {
                 }
                 PracticeAction::CustomPause => {
                     let result = app.show_settings(true);
-                    app.report(result, "");
+                    app.report_error(result);
                 }
                 PracticeAction::ToggleCardLock => {
                     let locked = !app.library.borrow().settings.practice_card_locked;

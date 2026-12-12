@@ -5,14 +5,20 @@ pub(super) fn expression_latex(text: &str) -> Option<String> {
     if text.chars().count() <= 1 {
         return None;
     }
-    // SMI marks literal clipboard fragments such as $pi$ and $a/b$ as LaTeX.
-    let trimmed = text.trim();
-    if trimmed.starts_with('$') && trimmed.ends_with('$') {
-        return Some(trimmed.to_owned());
+    // Preserve explicit LaTeX, including SMI's $pi$ and $a/b$ fragments.
+    // The editor also owns malformed LaTeX so a failed paste is atomic.
+    // Within a quoted expression, a backslash can escape a literal quote.
+    let prefix = text.split('"').next().unwrap_or_default();
+    if text.trim_start().starts_with('$')
+        || prefix.contains('\\')
+        || prefix.contains("^{")
+        || prefix.contains("_{")
+    {
+        return Some(text.to_owned());
     }
     let node = r#try::math_answer::recognize_inline(text, true)?;
     // A bare name is still a command. Let the live editor create its slots.
-    if node.kind == r#try::math_editor::Kind::Operator && !text.contains('\\') {
+    if node.kind == r#try::math_editor::Kind::Operator {
         return None;
     }
     // The clipboard reader also needs to distinguish parsed LaTeX from typing.
@@ -62,5 +68,57 @@ impl ClipboardAccess for SystemClipboard {
 
     fn write_text(&mut self, text: String) -> Result<(), Error> {
         self.handle()?.set_text(text).map_err(clipboard_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint_math_input::{Action, Editor};
+
+    #[test]
+    fn pasted_scripts_replace_one_selection_and_undo_in_one_step() {
+        for (written, expected) in [
+            ("x¹²", "x^{12}"),
+            ("x²³", "x^{23}"),
+            ("x⁻²", "x^{-2}"),
+            ("x⁻¹²", "x^{-12}"),
+            ("x⁴⁵", "x^{45}"),
+            ("a₁₂²", "a_{12}^{2}"),
+            ("x¹²y", "x^{12}y"),
+            ("x²³+1", "x^{23}+1"),
+            ("x²/y³", r"\frac{x^{2}}{y^{3}}"),
+            (r#""H₂O − m²"x⁻²"#, r"\text{H₂O − m²}x^{-2}"),
+        ] {
+            let mut editor = Editor::new();
+            editor.structured_typing = true;
+            editor.import_latex("old").unwrap();
+            editor.apply(Action::SelectAll).unwrap();
+            editor.paste(&expression_latex(written).unwrap()).unwrap();
+            assert_eq!(editor.latex().unwrap(), expected, "{written}");
+            editor.apply(Action::Undo).unwrap();
+            assert_eq!(editor.latex().unwrap(), "old");
+            assert!(editor.has_selection());
+        }
+    }
+
+    #[test]
+    fn explicit_clipboard_markup_bypasses_shorthand_recognition() {
+        for source in ["$pi$", "$a/b$", r"\text{x²}", "x^{2}", r"x\ "] {
+            assert_eq!(expression_latex(source).as_deref(), Some(source));
+        }
+        for key in ["x", "/", "²", "log"] {
+            assert!(expression_latex(key).is_none(), "{key}");
+        }
+        let mut editor = Editor::new();
+        editor.import_latex("a+b").unwrap();
+        editor.apply(Action::SelectAll).unwrap();
+        let before = editor.draft().unwrap();
+        assert!(
+            editor
+                .paste(&expression_latex(r"\frac{1}{").unwrap())
+                .is_err()
+        );
+        assert_eq!(editor.draft().unwrap(), before);
     }
 }

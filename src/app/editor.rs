@@ -1,58 +1,182 @@
 //! Question drafts and mixed text/math authoring in the main window.
 use super::*;
-use r#try::knowledge::ContentFormat;
+use r#try::card_editor::{CardChange, CardEdit};
+use r#try::knowledge::{Card, ContentFormat};
 
-#[derive(PartialEq)]
-pub(super) struct DraftState {
-    pack_name: slint::SharedString,
-    aliases: slint::SharedString,
-    mode: i32,
-    correct_choice: i32,
-    truth_choice: i32,
-    image: Option<String>,
-    fields: Vec<AppResult<(String, String)>>,
+#[derive(Clone, PartialEq)]
+pub(super) struct CardVersion {
+    pub key: QuestionKey,
+    pub card: Card,
+    pub mode: AnswerMode,
+}
+
+impl CardVersion {
+    pub fn capture(library: &Library, key: QuestionKey) -> Option<Self> {
+        let card = key.resolve(library)?;
+        let mode = library.card_answer_mode(&key.pack_id, &key.card_id);
+        Some(Self {
+            key,
+            card: card.clone(),
+            mode,
+        })
+    }
+
+    pub fn verify(&self, library: &Library) -> AppResult<()> {
+        if self.key.resolve(library) == Some(&self.card)
+            && self.mode == library.card_answer_mode(&self.key.pack_id, &self.key.card_id)
+        {
+            Ok(())
+        } else {
+            Err(tr!("题目或题型已改变，请重新打开后再编辑。").into())
+        }
+    }
+}
+
+pub(super) struct JudgmentConfirmation {
+    change: CardChange,
+    version: CardVersion,
+    mode: AnswerMode,
+    quick: bool,
+}
+
+mod session;
+pub(super) use session::EditorSession;
+use session::{DraftIssue, Selection};
+
+#[derive(Clone)]
+enum EditorTarget {
+    NewPack { id: String },
+    NewCard { pack_id: String },
+    Existing(QuestionKey),
+}
+
+// Slint owns only the live selection and text controls. Take one sample for
+// each operation. All content, including inactive fields, lives in the session.
+struct Controls {
+    selection: Selection,
+    aliases: String,
+    pack_name: String,
+}
+
+impl Controls {
+    fn read(window: &MainWindow) -> Self {
+        Self {
+            selection: Selection::read(window),
+            aliases: window.get_editor_aliases().to_string(),
+            pack_name: window.get_editor_pack_name().to_string(),
+        }
+    }
+}
+
+impl Selection {
+    fn read(window: &MainWindow) -> Self {
+        Self {
+            choice: usize::try_from(window.get_editor_correct_choice())
+                .ok()
+                .filter(|&i| i < 3),
+            truth: match window.get_editor_truth_choice() {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
+        }
+    }
+}
+
+struct SavePlan {
+    target: EditorTarget,
+    mode: AnswerMode,
+    change: CardChange,
+    pack_name: String,
+    image_changed: bool,
+}
+
+enum SaveOutcome {
+    Saved,
+    AddedCard,
+    AwaitingConfirmation,
 }
 
 impl App {
-    fn editor_state(&self, window: &MainWindow) -> DraftState {
-        DraftState {
-            pack_name: window.get_editor_pack_name(),
-            aliases: window.get_editor_aliases(),
-            mode: window.get_editor_answer_mode(),
-            correct_choice: window.get_editor_correct_choice(),
-            truth_choice: window.get_editor_truth_choice(),
-            image: self.editor_image.borrow().clone(),
-            fields: self
-                .math_fields
-                .borrow()
-                .iter()
-                .map(Field::content)
-                .collect(),
+    pub(super) fn editor_fields(&self) -> std::cell::Ref<'_, [Field]> {
+        std::cell::Ref::map(self.editor.borrow(), |session| {
+            session
+                .as_ref()
+                .map_or(&[][..], |session| session.fields.as_slice())
+        })
+    }
+
+    pub(super) fn editor_fields_mut(&self) -> std::cell::RefMut<'_, [Field]> {
+        std::cell::RefMut::map(self.editor.borrow_mut(), |session| {
+            session
+                .as_mut()
+                .map_or(&mut [][..], |session| session.fields.as_mut_slice())
+        })
+    }
+
+    pub(super) fn editor_image(&self) -> Option<String> {
+        self.editor.borrow().as_ref()?.image.clone()
+    }
+
+    pub(super) fn change_editor_image(&self, image: Option<String>) -> AppResult<()> {
+        self.editor
+            .borrow_mut()
+            .as_mut()
+            .ok_or(tr!("窗口已关闭。"))?
+            .replace_image(image);
+        // A drop can finish while a generated prompt is being edited in ƒ.
+        // Keep its original field intact until Apply or Cancel resolves it.
+        if !matches!(
+            self.structured_math.borrow().as_ref(),
+            Some((MathTarget::Content { .. }, _))
+        ) {
+            self.project_editor_image();
+        }
+        Ok(())
+    }
+
+    pub(super) fn project_editor_image(&self) {
+        let main = self.main_window.borrow();
+        let Some(window) = main.as_ref() else {
+            return;
+        };
+        let changed = self
+            .editor
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|session| session.project_image_change(Selection::read(window)));
+        if changed {
+            self.render_editor_preview();
+            if window.get_math_active_field() == 0 {
+                self.refresh_math(true);
+            }
         }
     }
 
+    pub(super) fn edited_card_key(&self) -> Option<QuestionKey> {
+        self.editor.borrow().as_ref()?.card_key().cloned()
+    }
+
     pub(super) fn editor_has_changes(&self, window: &MainWindow) -> bool {
-        self.editor_initial
-            .borrow()
-            .as_ref()
-            .is_some_and(|initial| {
-                self.image_task
+        let controls = Controls::read(window);
+        self.editor.borrow().as_ref().is_some_and(|session| {
+            self.image_task
+                .borrow()
+                .as_ref()
+                .is_some_and(|(revision, _)| *revision == self.image_revision.get())
+                || self
+                    .structured_math
                     .borrow()
                     .as_ref()
-                    .is_some_and(|(revision, _)| *revision == self.image_revision.get())
-                    || self
-                        .structured_math
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|(target, session)| {
-                            matches!(target, MathTarget::Content { .. }) && session.has_changes()
-                        })
-                    || *initial != self.editor_state(window)
-            })
+                    .is_some_and(|(target, session)| {
+                        matches!(target, MathTarget::Content { .. }) && session.has_changes()
+                    })
+                || session.has_changes(controls)
+        })
     }
 
     pub(super) fn set_editor_answer_mode(&self, index: i32) {
-        if self.pending_card_delete.borrow().is_some() {
+        if self.pending_card_delete.borrow().is_some() || self.pending_judgment.borrow().is_some() {
             return;
         }
         let Some(mode) = usize::try_from(index)
@@ -61,31 +185,47 @@ impl App {
         else {
             return;
         };
-        if !self.apply_content_math() {
+        if !self.finish_active_field() {
             return;
         }
-        if !self.flush_math() {
-            return;
+        let main = self.main_window.borrow();
+        let Some(window) = main.as_ref() else { return };
+        let controls = Controls::read(window);
+        {
+            let mut editor = self.editor.borrow_mut();
+            let Some(session) = editor.as_mut() else {
+                return;
+            };
+            session.show(mode, controls);
         }
-        if let Some(window) = self.main_window.borrow().as_ref() {
-            window.set_editor_answer_mode(index);
-            window.set_editor_error("".into());
-            window.set_math_active_field(-1);
-        }
-        self.seed_judgment(mode);
+        window.set_editor_answer_mode(index);
+        self.show_aliases(window);
+        window.set_editor_error("".into());
+        window.set_math_active_field(-1);
+        window.invoke_reset_editor_scroll();
         self.render_editor_preview();
     }
 
-    pub(super) fn seed_judgment(&self, mode: AnswerMode) {
-        if mode != AnswerMode::TrueFalse {
-            return;
+    pub(super) fn capture_aliases(&self, window: &MainWindow) {
+        let selection = Selection::read(window);
+        let aliases = window.get_editor_aliases();
+        if let Some(session) = self.editor.borrow_mut().as_mut() {
+            session.capture_aliases(selection, aliases.as_str());
         }
-        let mut fields = self.math_fields.borrow_mut();
-        if fields.len() >= 5
-            && fields[4].root.plain().trim().is_empty()
-            && let Ok((text, latex)) = fields[0].content()
-        {
-            fields[4] = Field::new(&text, &latex);
+    }
+
+    pub(super) fn show_aliases(&self, window: &MainWindow) {
+        let selection = Selection::read(window);
+        let aliases = self
+            .editor
+            .borrow_mut()
+            .as_mut()
+            .and_then(|session| session.visible_aliases(selection));
+        if let Some(aliases) = aliases {
+            if !aliases.is_empty() {
+                window.set_editor_extra(true);
+            }
+            window.set_editor_aliases(aliases.into());
         }
     }
 
@@ -99,6 +239,7 @@ impl App {
         if self.pending_delete.borrow().is_some()
             || self.pending_import.borrow().is_some()
             || self.pending_card_delete.borrow().is_some()
+            || self.pending_judgment.borrow().is_some()
         {
             return;
         }
@@ -133,9 +274,16 @@ impl App {
                 return;
             }
             (
-                EditorTarget::Card {
-                    pack_id: pack.id.clone(),
-                    card_id: card.and_then(|c| c.id.clone()),
+                if let Some(card) = card {
+                    let Some(card_id) = &card.id else { return };
+                    EditorTarget::Existing(QuestionKey {
+                        pack_id: pack.id.clone(),
+                        card_id: card_id.clone(),
+                    })
+                } else {
+                    EditorTarget::NewCard {
+                        pack_id: pack.id.clone(),
+                    }
                 },
                 card.map(CardDraft::from).unwrap_or_default(),
                 pack.name.clone(),
@@ -150,72 +298,45 @@ impl App {
                 .unwrap_or_default(),
             )
         };
+        let source_mode = mode;
         let mode = requested_mode.unwrap_or(mode);
+        let session = EditorSession::open(target, draft, name, source_mode, mode);
         self.image_revision
             .set(self.image_revision.get().wrapping_add(1));
-        let draft_image = draft.prompt_image.clone();
+        let draft_image = session.image.clone();
         window.set_editor_image_loading(self.image_task.borrow().is_some());
-        self.math_fields.replace(vec![
-            Field::new(&draft.prompt, &draft.prompt_latex),
-            Field::new(&draft.answer, &draft.answer_latex),
-            Field::new(&draft.choice_one, &draft.choice_one_latex),
-            Field::new(&draft.choice_two, &draft.choice_two_latex),
-            Field::new(&draft.statement, &draft.statement_latex),
-            Field::new(&draft.correction, &draft.correction_latex),
-        ]);
         self.math_pending.set(false);
         self.math_paths.borrow_mut().clear();
         window.set_math_active_field(-1);
         window.set_math_error("".into());
         window.set_current_tab(0);
-        let show_aliases = !draft.aliases.is_empty();
         window.set_editor_new_pack(new_pack);
-        window.set_editor_can_delete(matches!(
-            &target,
-            EditorTarget::Card {
-                card_id: Some(_),
-                ..
-            }
-        ));
+        window.set_editor_can_delete(session.card_key().is_some());
         window.set_editor_title(title.into());
         window.set_editor_answer_mode(mode.index());
-        window.set_editor_correct_choice(if draft.answer.trim().is_empty() {
-            -1
-        } else {
-            0
-        });
-        window.set_editor_pack_name(name.into());
-        window.set_editor_prompt(draft.prompt.into());
-        window.set_editor_answer(draft.answer.into());
-        window.set_editor_aliases(draft.aliases.into());
-        window.set_editor_prompt_latex(draft.prompt_latex.into());
-        window.set_editor_answer_latex(draft.answer_latex.into());
-        window.set_editor_choice_one(draft.choice_one.into());
-        window.set_editor_choice_two(draft.choice_two.into());
-        window.set_editor_choice_one_latex(draft.choice_one_latex.into());
-        window.set_editor_choice_two_latex(draft.choice_two_latex.into());
-        window.set_editor_statement(draft.statement.into());
-        window.set_editor_statement_latex(draft.statement_latex.into());
-        window.set_editor_is_true(draft.is_true);
-        window.set_editor_truth_choice(if draft.has_judgment {
-            i32::from(!draft.is_true)
-        } else {
-            -1
-        });
-        window.set_editor_correction(draft.correction.into());
-        window.set_editor_correction_latex(draft.correction_latex.into());
-        window.set_editor_extra(show_aliases);
+        let selection = session.initial_selection();
+        window.set_editor_correct_choice(selection.choice.map_or(-1, |i| i as i32));
+        window.set_editor_pack_name(session.initial_pack_name().into());
+        window.set_editor_aliases(session.initial_aliases().into());
+        window.set_editor_truth_choice(selection.truth.map_or(-1, |truth| i32::from(!truth)));
+        window.set_editor_extra(!session.initial_aliases().is_empty());
         window.set_editor_error("".into());
         window.set_message("".into());
-        self.editor.replace(Some(target));
+        self.editor.replace(Some(session));
         window.set_editor_visible(true);
         window.invoke_reset_editor_scroll();
-        self.seed_judgment(mode);
-        self.render_editor_preview();
-        if let Err(error) = self.set_editor_image(draft_image) {
-            window.set_editor_error(error.into());
+        if self.set_editor_image(draft_image).is_err() {
+            // Keep an unreadable reference removable without displaying a stale image.
+            window.set_editor_has_image(true);
+            Self::show_editor_picture(window, None);
+            window.set_editor_image_error(tr!("无法显示题面图片。请重新添加或移除图片。").into());
         }
-        self.editor_initial.replace(Some(self.editor_state(window)));
+        self.render_editor_preview();
+        // A blank card starts in its prompt. Leave existing content collapsed
+        // for inspection and let a new pack start in its name field instead.
+        if !new_pack && index.is_none() && mode == AnswerMode::Input {
+            self.activate_content(0);
+        }
     }
 
     pub(super) fn render_editor_preview(&self) {
@@ -226,7 +347,7 @@ impl App {
         let Some(window) = main.as_ref() else {
             return;
         };
-        let fields = self.math_fields.borrow();
+        let fields = self.editor_fields();
         let previews = fields
             .iter()
             .map(|field| {
@@ -249,7 +370,7 @@ impl App {
             .collect::<Vec<_>>();
         if previews.len() >= 2 {
             window.set_editor_prompt_preview(previews[0].clone());
-            window.set_editor_answer_preview(previews[1].clone());
+            window.set_editor_answer_preview(previews[Selection::read(window).slot() + 1].clone());
         }
         window.set_editor_fields(ModelRc::new(VecModel::from(previews)));
         drop(fields);
@@ -340,20 +461,43 @@ impl App {
         }
     }
 
-    pub(super) fn activate_content(&self, index: i32) {
+    // Only leave a field after both the structured formula and its host input
+    // have accepted the edit. An invalid draft stays ready for correction.
+    fn finish_active_field(&self) -> bool {
         if !self.apply_content_math() {
-            return;
+            return false;
         }
-        if !self.flush_math() {
+        if self.flush_math() {
+            return true;
+        }
+        if let Some(window) = self.main_window.borrow().as_ref() {
+            window.invoke_restore_draft_focus();
+        }
+        false
+    }
+
+    pub(super) fn activate_content(&self, index: i32) {
+        if !self.finish_active_field() {
             return;
         }
         if usize::try_from(index)
             .ok()
-            .is_none_or(|i| i >= self.math_fields.borrow().len())
+            .is_none_or(|i| i >= self.editor_fields().len())
         {
             return;
         }
         if let Some(window) = self.main_window.borrow().as_ref() {
+            let index = if index == 1
+                && self
+                    .editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.mode == AnswerMode::Input)
+            {
+                Selection::read(window).slot() as i32 + 1
+            } else {
+                index
+            };
             window.set_math_active_field(index);
         }
         self.refresh_math(true);
@@ -379,6 +523,11 @@ impl App {
     }
 
     pub(super) fn flush_math(&self) -> bool {
+        // Switching fields cancels the debounce timer. Publish the outgoing
+        // preview first, but never render the previous keystroke while typing.
+        if self.editor_preview_timer.running() && !self.math_pending.get() {
+            self.refresh_math(false);
+        }
         self.editor_preview_timer.stop();
         let main = self.main_window.borrow();
         let Some(window) = main.as_ref() else {
@@ -387,18 +536,23 @@ impl App {
         let Ok(index) = usize::try_from(window.get_math_active_field()) else {
             return true;
         };
-        let mut fields = self.math_fields.borrow_mut();
+        self.capture_aliases(window);
+        let mut fields = self.editor_fields_mut();
         let Some(field) = fields.get_mut(index) else {
             return false;
         };
         if !self.math_pending.get() {
             return field.error().is_none();
         }
+        window.set_editor_error("".into());
         match field.update(window.get_math_input().as_str()) {
             Ok(()) => {
+                drop(fields);
+                if index == Selection::read(window).slot() + 1 {
+                    self.show_aliases(window);
+                }
                 self.math_pending.set(false);
                 window.set_math_error("".into());
-                window.set_editor_error("".into());
                 true
             }
             Err(error) => {
@@ -416,16 +570,21 @@ impl App {
         let Ok(index) = usize::try_from(window.get_math_active_field()) else {
             return;
         };
-        let mut fields = self.math_fields.borrow_mut();
+        self.capture_aliases(window);
+        let mut fields = self.editor_fields_mut();
         let Some(field) = fields.get_mut(index) else {
             return;
         };
+        window.set_editor_error("".into());
         if let Err(error) = change(field) {
             window.set_math_error(error.into());
             return;
         }
         window.set_math_error("".into());
         drop(fields);
+        if index == Selection::read(window).slot() + 1 {
+            self.show_aliases(window);
+        }
         drop(main);
         self.refresh_math(true);
     }
@@ -438,7 +597,7 @@ impl App {
         let Ok(index) = usize::try_from(window.get_math_active_field()) else {
             return;
         };
-        let fields = self.math_fields.borrow();
+        let fields = self.editor_fields();
         let Some(field) = fields.get(index) else {
             return;
         };
@@ -551,7 +710,7 @@ impl App {
         if index == 0 {
             window.set_editor_prompt_preview(preview.clone());
         }
-        if index == 1 {
+        if index == Selection::read(window).slot() + 1 {
             window.set_editor_answer_preview(preview);
         }
     }
@@ -569,16 +728,10 @@ impl App {
     }
 
     pub(super) fn save_editor(self: &Rc<Self>) {
-        if !self.apply_content_math() {
-            return;
-        }
-        if self.image_task.borrow().is_some() {
-            return;
-        }
-        if self.pending_card_delete.borrow().is_some() {
-            return;
-        }
-        if !self.flush_math() {
+        if self.pending_card_delete.borrow().is_some()
+            || self.pending_judgment.borrow().is_some()
+            || self.image_task.borrow().is_some()
+        {
             return;
         }
         let Some(window) = self
@@ -589,145 +742,257 @@ impl App {
         else {
             return;
         };
-        let Some(mode) = usize::try_from(window.get_editor_answer_mode())
-            .ok()
-            .and_then(|index| AnswerMode::ALL.get(index).copied())
-        else {
-            window.set_editor_error(tr!("请选择这道题的答题方式。").into());
-            return;
-        };
-        if (mode == AnswerMode::MultipleChoice
-            && !(0..3).contains(&window.get_editor_correct_choice()))
-            || (mode == AnswerMode::TrueFalse
-                && !(0..2).contains(&window.get_editor_truth_choice()))
-        {
-            window.set_editor_error(tr!("请选择正确答案。").into());
+        if !self.finish_active_field() {
             return;
         }
-        let draft = match self.editor_draft(&window, mode) {
-            Ok(draft) => draft,
-            Err(error) => {
-                window.set_editor_error(error.into());
-                return;
+        window.invoke_reset_editor_error_area();
+        match self.save_snapshot(&window) {
+            Ok(outcome @ (SaveOutcome::Saved | SaveOutcome::AddedCard)) => {
+                self.close_editor();
+                self.refresh();
+                if matches!(outcome, SaveOutcome::AddedCard) {
+                    window.invoke_reveal_added_card();
+                }
             }
-        };
-        let card = draft.into_card_for_mode(
-            mode,
-            usize::try_from(window.get_editor_correct_choice()).unwrap_or_default(),
-        );
-        if let Some(id) = &card.prompt_image
-            && let Err(error) = self.store.media().read(id)
-        {
-            window.set_editor_error(error.into());
-            return;
+            Ok(SaveOutcome::AwaitingConfirmation) => {}
+            Err(error) => window.set_editor_error(error.into()),
         }
-        let result = match self.editor.borrow().as_ref() {
-            Some(EditorTarget::NewPack { id }) => {
+    }
+
+    fn save_snapshot(self: &Rc<Self>, window: &MainWindow) -> AppResult<SaveOutcome> {
+        let SavePlan {
+            target,
+            change,
+            mode,
+            pack_name,
+            ..
+        } = self.editor_plan(window)?;
+        match &target {
+            EditorTarget::NewPack { id } => {
                 let pack = KnowledgePack {
                     format: "try".into(),
                     schema_version: 1,
                     id: id.clone(),
-                    name: window.get_editor_pack_name().trim().to_owned(),
+                    name: pack_name.trim().to_owned(),
                     tag: String::new(),
                     description: String::new(),
-                    cards: vec![card],
+                    cards: vec![change.card],
                 };
-                let result = self.commit(|library| {
+                self.commit(|library| {
                     library.import(pack, false)?;
                     let card_id = library.packs.last().unwrap().cards[0].id.clone().unwrap();
                     library.set_card_answer_mode(id, &card_id, mode)
-                });
-                if result.is_ok() {
-                    self.selected_pack
-                        .set(self.library.borrow().packs.len() - 1);
-                    window.invoke_reset_overview();
+                })?;
+                self.selected_pack
+                    .set(self.library.borrow().packs.len() - 1);
+                window.invoke_reset_overview();
+            }
+            EditorTarget::Existing(key) => {
+                let version = self.editor_version(key.clone())?;
+                if self.request_judgment_confirmation(&version, &change, mode, false) {
+                    return Ok(SaveOutcome::AwaitingConfirmation);
                 }
-                result
+                self.commit_card(&version, change.card, mode)?;
             }
-            Some(EditorTarget::Card { pack_id, card_id }) => self.commit(|library| {
-                library.save_card_with_mode(pack_id, card_id.as_deref(), card, mode)
-            }),
-            None => return,
+            EditorTarget::NewCard { pack_id } => {
+                self.commit(|library| library.save_edited_card(pack_id, None, change.card, mode))?;
+                return Ok(SaveOutcome::AddedCard);
+            }
+        }
+        Ok(SaveOutcome::Saved)
+    }
+
+    pub(super) fn editor_version(&self, key: QuestionKey) -> AppResult<CardVersion> {
+        let version = self
+            .editor
+            .borrow()
+            .as_ref()
+            .ok_or(tr!("窗口已关闭。"))?
+            .version(key)?;
+        version.verify(&self.library.borrow())?;
+        Ok(version)
+    }
+
+    pub(super) fn commit_card(
+        self: &Rc<Self>,
+        version: &CardVersion,
+        card: Card,
+        mode: AnswerMode,
+    ) -> AppResult<()> {
+        self.commit(|library| {
+            version.verify(library)?;
+            library.save_edited_card(&version.key.pack_id, Some(&version.key.card_id), card, mode)
+        })
+    }
+
+    pub(super) fn request_judgment_confirmation(
+        &self,
+        version: &CardVersion,
+        change: &CardChange,
+        mode: AnswerMode,
+        quick: bool,
+    ) -> bool {
+        let Some(old) = &change.keep_answer else {
+            return false;
         };
-        match result {
-            Ok(()) => {
-                self.close_editor();
-                self.refresh();
-            }
-            Err(error) => {
-                window.set_editor_error(error.into());
+        if let Some(window) = self.main_window.borrow().as_ref() {
+            self.pending_judgment.replace(Some(JudgmentConfirmation {
+                change: change.clone(),
+                version: version.clone(),
+                mode,
+                quick,
+            }));
+            window.set_judgment_confirmation(
+                tr!(
+                    "判断已改为 {new}，填空和知识展示的答案仍为 {old}。要同步修改吗？",
+                    new = change.card.answer,
+                    old = old
+                )
+                .into(),
+            );
+        }
+        true
+    }
+
+    pub(super) fn resolve_judgment(self: &Rc<Self>, link: Option<bool>) {
+        let Some(pending) = self.pending_judgment.borrow_mut().take() else {
+            return;
+        };
+        let Some(window) = self
+            .main_window
+            .borrow()
+            .as_ref()
+            .map(ComponentHandle::clone_strong)
+        else {
+            return;
+        };
+        window.set_judgment_confirmation("".into());
+        let leave = self.pending_leave.take();
+        let Some(link) = link else {
+            window.invoke_restore_draft_focus();
+            return;
+        };
+        if !pending.quick
+            && (self.image_task.borrow().is_some()
+                || !self
+                    .editor_plan(&window)
+                    .is_ok_and(|plan| matches!(plan.target, EditorTarget::Existing(ref key) if key == &pending.version.key)
+                        && plan.change == pending.change && plan.mode == pending.mode))
+        {
+            window.set_editor_error(tr!("题目或题型已改变，请重新打开后再编辑。").into());
+            return;
+        }
+        let result = self.commit_card(&pending.version, pending.change.resolve(link), pending.mode);
+        if pending.quick {
+            self.report_error(result);
+        } else if let Err(error) = result {
+            window.set_editor_error(error.into());
+        } else {
+            self.close_editor();
+            self.refresh();
+            if let Some(action) = leave {
+                self.finish_leave(action);
             }
         }
     }
 
-    fn editor_draft(&self, window: &MainWindow, mode: AnswerMode) -> AppResult<CardDraft> {
-        let mut draft = CardDraft {
-            prompt_image: self.editor_image.borrow().clone(),
-            prompt: window.get_editor_prompt().to_string(),
-            prompt_latex: window.get_editor_prompt_latex().to_string(),
-            answer: window.get_editor_answer().to_string(),
-            answer_latex: window.get_editor_answer_latex().to_string(),
-            aliases: window.get_editor_aliases().to_string(),
-            choice_one: window.get_editor_choice_one().to_string(),
-            choice_one_latex: window.get_editor_choice_one_latex().to_string(),
-            choice_two: window.get_editor_choice_two().to_string(),
-            choice_two_latex: window.get_editor_choice_two_latex().to_string(),
-            statement: window.get_editor_statement().to_string(),
-            statement_latex: window.get_editor_statement_latex().to_string(),
-            is_true: window.get_editor_is_true(),
-            correction: window.get_editor_correction().to_string(),
-            correction_latex: window.get_editor_correction_latex().to_string(),
-            ..Default::default()
-        };
-        // seed_judgment can initialize an untouched statement from the prompt.
-        let seeded_statement = mode == AnswerMode::TrueFalse && draft.statement.trim().is_empty();
-        let contents = [
-            (&mut draft.prompt, &mut draft.prompt_latex, false),
-            (&mut draft.answer, &mut draft.answer_latex, false),
-            (&mut draft.choice_one, &mut draft.choice_one_latex, false),
-            (&mut draft.choice_two, &mut draft.choice_two_latex, false),
-            (
-                &mut draft.statement,
-                &mut draft.statement_latex,
-                seeded_statement,
-            ),
-            (&mut draft.correction, &mut draft.correction_latex, false),
-        ];
-        for (field, (text, latex, seeded)) in self.math_fields.borrow().iter().zip(contents) {
-            if field.is_dirty() || seeded {
-                (*text, *latex) = field.content()?;
-            }
+    // Materialize the candidate before invoking any store or UI operations.
+    fn editor_plan(&self, window: &MainWindow) -> AppResult<SavePlan> {
+        let controls = Controls::read(window);
+        let selected_field = controls.selection.slot() + 1;
+        let plan = self
+            .editor
+            .borrow_mut()
+            .as_mut()
+            .ok_or(tr!("窗口已关闭。"))?
+            .plan(controls);
+        // The session borrow must end before focusing a field re-enters it.
+        let plan = plan.map_err(|issue| self.reveal_issue(window, selected_field, issue))?;
+        if plan.image_changed
+            && let Some(id) = &plan.change.card.prompt_image
+        {
+            self.store.media().read(id)?;
         }
-        draft.has_judgment = mode == AnswerMode::TrueFalse
-            || !draft.statement.trim().is_empty()
-            || !draft.statement_latex.trim().is_empty()
-            || !draft.correction.trim().is_empty()
-            || !draft.correction_latex.trim().is_empty();
-        Ok(draft)
+        Ok(plan)
     }
 
-    pub(super) fn close_editor(&self) {
+    fn reveal_issue(
+        &self,
+        window: &MainWindow,
+        selected_field: usize,
+        issue: DraftIssue,
+    ) -> String {
+        // Never change the author's chosen practice mode to expose a hidden
+        // field. Say which tab needs attention and preserve the current draft.
+        let mode = window.get_editor_answer_mode();
+        match issue {
+            DraftIssue::PackName => {
+                window.set_math_active_field(-1);
+                window.invoke_focus_editor_name();
+                tr!("知识包名称须为 1 至 80 个字符。").into()
+            }
+            DraftIssue::Field(field, message) => {
+                let visible = match field {
+                    0 => mode != AnswerMode::TrueFalse.index(),
+                    1..=3 => {
+                        mode == AnswerMode::MultipleChoice.index()
+                            || (mode == AnswerMode::Input.index() && field == selected_field)
+                    }
+                    4 => mode == AnswerMode::TrueFalse.index(),
+                    _ => false,
+                };
+                if visible {
+                    self.activate_content(field as i32);
+                    window.invoke_focus_editor_field(field as i32);
+                    message
+                } else if field == 0 || field == selected_field {
+                    tr!("请在「填空题」中补全题目和答案。").into()
+                } else if field <= 3 {
+                    tr!("请在「选择题」中补齐选项，或清空两个干扰项。").into()
+                } else {
+                    tr!("判断题需要一个明确的陈述。").into()
+                }
+            }
+            DraftIssue::Truth if mode != AnswerMode::TrueFalse.index() => {
+                tr!("请在「判断题」中选择正误。").into()
+            }
+            DraftIssue::CorrectOption | DraftIssue::Truth => {
+                window.set_math_active_field(-1);
+                window.invoke_focus_editor_pick();
+                tr!("请选择正确答案。").into()
+            }
+        }
+    }
+
+    pub(super) fn discard_editor(&self) {
         self.close_structured_math_for(false);
+        // The worker owns only the source path and sends normalized bytes.
+        // Dropping the receiver prevents stale work from blocking a new card.
+        self.image_task_timer.stop();
+        self.image_task.borrow_mut().take();
         self.image_revision
             .set(self.image_revision.get().wrapping_add(1));
-        self.editor_image.borrow_mut().take();
         self.close_image_preview();
         self.editor_preview_timer.stop();
         self.pending_card_delete.borrow_mut().take();
+        self.pending_judgment.borrow_mut().take();
         self.editor.borrow_mut().take();
-        self.editor_initial.borrow_mut().take();
-        self.math_fields.borrow_mut().clear();
         self.math_paths.borrow_mut().clear();
         self.math_pending.set(false);
+    }
+
+    pub(super) fn close_editor(&self) {
+        self.discard_editor();
         if let Some(window) = self.main_window.borrow().as_ref() {
             window.set_card_delete_pending(false);
+            window.set_judgment_confirmation("".into());
             window.set_editor_can_delete(false);
             window.set_card_delete_prompt("".into());
             window.set_editor_visible(false);
-            window.set_editor_picture(slint::Image::default());
-            window.set_editor_picture_width(0.0);
-            window.set_editor_picture_height(0.0);
+            Self::show_editor_picture(window, None);
             window.set_editor_has_image(false);
+            window.set_editor_image_loading(false);
+            window.set_editor_image_error("".into());
             window.set_editor_error("".into());
             window.set_editor_prompt_preview(AnswerOption::default());
             window.set_editor_answer_preview(AnswerOption::default());

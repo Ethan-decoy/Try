@@ -71,6 +71,10 @@ pub fn activate(preference: InterfaceLanguage) -> Language {
     language
 }
 
+pub fn current_language() -> Language {
+    LANGUAGE.get()
+}
+
 pub fn apply_to_slint() -> Result<(), slint::SelectBundledTranslationError> {
     slint::select_bundled_translation(match LANGUAGE.get() {
         Language::Chinese => "",

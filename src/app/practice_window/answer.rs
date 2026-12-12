@@ -1,5 +1,6 @@
 //! Answer input, grading, feedback and frozen problem evidence.
 use super::*;
+use r#try::math_answer::Assessment;
 use r#try::problem_report::AnswerAttempt;
 
 impl App {
@@ -7,19 +8,14 @@ impl App {
         let mut practice = self.practice.borrow_mut();
         let Some(session) = practice
             .as_mut()
-            .filter(|session| session.diagnostic_id == id && session.awaiting_interaction)
+            .filter(|session| session.diagnostic_id == id && session.awaiting_interaction())
         else {
             return;
         };
-        session.awaiting_interaction = false;
+        session.phase = PracticePhase::active(session.prepared.knowledge_only);
         session.window.set_awaiting_interaction(false);
         if !session.prepared.knowledge_only {
-            session.review_token = self.learner.borrow_mut().presented(
-                &session.question,
-                session.prepared.mode,
-                chrono::Utc::now().timestamp(),
-                origin,
-            );
+            session.present(&self.library, origin);
         }
         session.window.invoke_focus_practice();
     }
@@ -27,7 +23,7 @@ impl App {
     pub(in crate::app) fn edit_answer_input(&self, input: &str) {
         let practice = self.practice.borrow();
         let Some(session) = practice.as_ref().filter(|session| {
-            !session.answered
+            !session.answered()
                 && session.prepared.mode == AnswerMode::Input
                 && !session.prepared.knowledge_only
                 && !session.prepared.allows_formula_input()
@@ -45,7 +41,7 @@ impl App {
         }
         let selection = {
             let mut practice = self.practice.borrow_mut();
-            let Some(session) = practice.as_mut().filter(|session| !session.answered) else {
+            let Some(session) = practice.as_mut().filter(|session| !session.answered()) else {
                 return;
             };
             let Some((input, selection)) =
@@ -99,13 +95,13 @@ impl App {
             let mut practice = self.practice.borrow_mut();
             let Some(session) = practice
                 .as_mut()
-                .filter(|session| !session.answered && !session.awaiting_interaction)
+                .filter(|session| session.phase == PracticePhase::Answering)
             else {
                 return;
             };
             let attempt = if session.prepared.allows_formula_input() {
-                let active = self.structured_math.borrow();
-                let Some((MathTarget::Practice(id), edit)) = active.as_ref() else {
+                let mut active = self.structured_math.borrow_mut();
+                let Some((MathTarget::Practice(id), edit)) = active.as_mut() else {
                     return;
                 };
                 if *id != session.diagnostic_id {
@@ -123,16 +119,24 @@ impl App {
                 }
             };
             let input_text = attempt.input.clone();
-            let result = assess_input(session, attempt);
-            if result.is_some() {
-                session.window.set_answer_text(input_text.into());
-            }
-            result
+            let Some(result) = assess_input(session, attempt) else {
+                return;
+            };
+            let Some(grade) = result.grade() else {
+                let message = match result {
+                    Assessment::Incomplete => tr!("请先填写完整的公式。"),
+                    _ => tr!("暂时无法核对这道题的公式。请检查题目或标准答案。"),
+                };
+                if let Some((_, edit)) = self.structured_math.borrow_mut().as_mut() {
+                    show_formula_error(session, edit, message.to_owned());
+                }
+                return;
+            };
+            session.window.set_answer_text(input_text.into());
+            grade
         };
-        if let Some(correct) = correct {
-            self.close_structured_math_for(true);
-            self.finish_answer(correct, None);
-        }
+        self.close_structured_math_for(true);
+        self.finish_answer(correct, None);
     }
 
     pub(in crate::app) fn choose_answer(self: &Rc<Self>, index: i32) {
@@ -154,13 +158,13 @@ impl App {
             .practice
             .borrow()
             .as_ref()
-            .is_none_or(|session| session.awaiting_interaction)
+            .is_none_or(|session| session.phase != PracticePhase::Answering)
         {
             return;
         }
 
         self.refresh_answer_preview();
-        let review_token = {
+        let (id, review_token) = {
             let mut session = self.practice.borrow_mut();
             let Some(session) = session.as_mut() else {
                 return;
@@ -168,38 +172,109 @@ impl App {
             if !session.finish_answer_feedback(correct, choice) {
                 return;
             }
-            let token = session.review_token.take();
-            if session.prepared.mode == AnswerMode::Input && session.answer_cues_seen {
-                None
-            } else {
-                token
+            let mut token = session.review_token.take();
+            if session.cued_input() {
+                token = None;
             }
+            (session.diagnostic_id, token)
         };
-        if correct {
-            self.arm_card_close();
-        } else {
+        if !correct {
             self.cancel_card_close();
         }
         if let Some(token) = review_token {
-            let outcome = self.learner.borrow_mut().answer(
-                &self.library.borrow(),
-                &token,
-                correct,
-                chrono::Utc::now().timestamp(),
-            );
-            if let Err(error) = outcome {
-                self.notify(&tr!("练习结果未能保存：{error}", error = error), true);
+            if self.review_save_timer.running() {
+                self.finish_review_save(None);
             }
+            let outcome =
+                self.library
+                    .submit_answer(&token, correct, chrono::Utc::now().timestamp());
+            if let Err(error) = outcome {
+                self.report_review_failure(Some(id), error);
+            } else if self.library.answer_pending() {
+                let weak = Rc::downgrade(self);
+                self.review_save_timer.start(
+                    TimerMode::Repeated,
+                    Duration::from_millis(50),
+                    move || {
+                        if let Some(app) = weak.upgrade()
+                            && !app.library.answer_pending()
+                        {
+                            app.finish_review_save(Some(id));
+                        }
+                    },
+                );
+            } else {
+                self.finish_review_save(Some(id));
+            }
+        }
+        // An immediate error dialog can close or replace this card.
+        if correct
+            && self
+                .practice
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.diagnostic_id == id)
+        {
+            self.arm_card_close();
+        }
+    }
+
+    fn finish_review_save(self: &Rc<Self>, id: Option<u64>) {
+        self.review_save_timer.stop();
+        if let Err(error) = self.library.flush_answers() {
+            self.report_review_failure(id, error);
+        }
+    }
+
+    fn report_review_failure(self: &Rc<Self>, id: Option<u64>, error: String) {
+        let affected = self
+            .practice
+            .borrow()
+            .as_ref()
+            .filter(|session| Some(session.diagnostic_id) == id)
+            .map(|session| session.window.clone_strong());
+        if let Some(window) = &affected {
+            window.set_learning_unavailable(true);
+        }
+        // A late modal error must not use up the time to read the answer.
+        let restart = affected.is_some()
+            && self.card_close_timer.running()
+            && self.main_window.borrow().is_none();
+        if restart {
+            self.cancel_card_close();
+        }
+        self.notify(&tr!("练习结果未能保存：{error}", error = error), true);
+        if restart
+            && self
+                .practice
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| Some(s.diagnostic_id) == id)
+        {
+            self.arm_card_close();
         }
     }
 }
 
+fn show_formula_error(
+    session: &PracticeSession,
+    edit: &mut crate::structured_math::Session,
+    error: String,
+) {
+    edit.set_validation_error(error.clone());
+    session
+        .window
+        .global::<crate::MathInputState>()
+        .set_error(error.into());
+}
+
 fn prepare_formula_attempt(
     session: &PracticeSession,
-    edit: &crate::structured_math::Session,
+    edit: &mut crate::structured_math::Session,
 ) -> Option<AnswerAttempt> {
     let draft = edit.latex_source();
     if draft.trim().is_empty() {
+        show_formula_error(session, edit, tr!("请输入答案").to_owned());
         return None;
     }
     let ui = session.window.global::<crate::MathInputState>();
@@ -210,7 +285,7 @@ fn prepare_formula_attempt(
         }
         Err(error) => {
             let Some(spelling) = session.question.card.edited_literal_spelling(&draft) else {
-                ui.set_error(error.into());
+                show_formula_error(session, edit, error);
                 return None;
             };
             (draft, spelling.to_owned())
@@ -253,30 +328,52 @@ pub(super) fn sync_answer_position(
 }
 
 // Assessment is shared by the application and offscreen record regressions.
-fn assess_input(session: &mut PracticeSession, attempt: AnswerAttempt) -> Option<bool> {
-    if attempt.input.trim().is_empty()
-        || session.answered
+fn assess_input(session: &mut PracticeSession, attempt: AnswerAttempt) -> Option<Assessment> {
+    if session.answered()
         || session.prepared.knowledge_only
         || session.prepared.mode != AnswerMode::Input
     {
         return None;
     }
+    if attempt.input.trim().is_empty() {
+        session.window.set_input_error(tr!("请输入答案").into());
+        return None;
+    }
     let card = &session.question.card;
-    let correct = if session.prepared.allows_formula_input() {
-        card.accepts_edited_formula(attempt.math_latex.as_deref()?)
+    let assessment = if session.prepared.allows_formula_input() {
+        card.assess_edited_formula(attempt.math_latex.as_deref()?)
+    } else if card.accepts(&attempt.input) {
+        Assessment::Correct
     } else {
-        card.accepts(&attempt.input)
+        Assessment::Incorrect
     };
-    session.last_attempt = Some(attempt);
-    Some(correct)
+    if assessment.grade().is_some() {
+        session.last_attempt = Some(attempt);
+    }
+    Some(assessment)
 }
 
 impl PracticeSession {
+    pub(super) fn cued_input(&self) -> bool {
+        self.prepared.mode == AnswerMode::Input && self.answer_cues_seen
+    }
+
+    pub(super) fn present(&mut self, library: &LibrarySession, origin: LearningOrigin) {
+        self.review_token = library.presented(
+            &self.question,
+            &self.prepared,
+            chrono::Utc::now().timestamp(),
+            origin,
+        );
+        self.window
+            .set_learning_unavailable(self.review_token.is_none());
+    }
+
     fn finish_answer_feedback(&mut self, correct: bool, choice: Option<usize>) -> bool {
-        if self.answered || self.awaiting_interaction {
+        if self.phase != PracticePhase::Answering || self.prepared.knowledge_only {
             return false;
         }
-        self.answered = true;
+        self.phase = PracticePhase::Feedback { correct };
         self.window
             .set_selected_option(choice.map_or(-1, |index| index as i32));
         self.window.set_correct_option(
@@ -309,9 +406,9 @@ pub(in crate::app) fn problem_context(
         outcome: if session.prepared.knowledge_only {
             Outcome::Knowledge
         } else {
-            match window.get_feedback() {
-                1 => Outcome::Correct,
-                2 => Outcome::Incorrect,
+            match session.phase {
+                PracticePhase::Feedback { correct: true } => Outcome::Correct,
+                PracticePhase::Feedback { correct: false } => Outcome::Incorrect,
                 _ => Outcome::Unanswered,
             }
         },
@@ -369,8 +466,7 @@ mod tests {
                 card,
             },
             prepared,
-            answered: false,
-            awaiting_interaction: false,
+            phase: PracticePhase::Answering,
             input_guard: None,
             review_token: None,
             answer_cues_seen: false,
@@ -409,6 +505,18 @@ mod tests {
         assert_eq!(first.get_frame_scale(), opening_scale);
         app.hide_outgoing_practice();
         let second = open(8, crate::MotionPreference::Full);
+        app.prepare_practice_math();
+        let math = second.global::<crate::MathInputState>();
+        math.invoke_committed("x".into());
+        // Late input from the dismissed window must not change or grade card 8.
+        let stale = first.global::<crate::MathInputState>();
+        stale.invoke_committed("y".into());
+        first.invoke_submit_answer("y".into());
+        stale.invoke_dismiss();
+        assert_eq!(second.get_answer_text(), "x");
+        assert_eq!(second.get_feedback(), 0);
+        assert!(math.get_open());
+        assert_eq!(app.practice.borrow().as_ref().unwrap().diagnostic_id, 8);
         second.invoke_dismiss();
         first.invoke_dismiss_finished();
         assert_eq!(app.outgoing_practice.borrow().as_ref().unwrap().0, 8);
@@ -477,10 +585,8 @@ mod tests {
         card.hide().unwrap();
     }
 
-    #[test]
     #[cfg(target_os = "windows")]
-    fn changing_the_live_type_saves_the_preference_without_counting_cued_recall() {
-        let adapter = software_window();
+    fn practice_fixture() -> (tempfile::TempDir, Rc<App>, Question) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_owned()).unwrap();
         let library = store.load().unwrap();
@@ -500,10 +606,137 @@ mod tests {
         let floating = Rc::new(FloatingWindow::new(&library.settings));
         let app = App::new(store, library, floating).unwrap();
         let now = chrono::Utc::now().timestamp();
-        app.learner
-            .borrow_mut()
-            .choose(&app.library.borrow(), None, now, &mut rand::rng())
+        app.library
+            .draw(None, now, &mut rand::rng(), app.store.media())
             .unwrap();
+        (directory, app, question)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn choice_session() -> (tempfile::TempDir, Rc<App>, PracticeWindow) {
+        let adapter = software_window();
+        let (directory, app, question) = practice_fixture();
+        let window = PracticeWindow::new().unwrap();
+        let mut active = session(&window);
+        let mode = AnswerMode::MultipleChoice;
+        active.question = question;
+        active.prepared =
+            PreparedQuestion::new(&active.question.card, mode, &mut rand::rng()).unwrap();
+        active.answer_cues_seen = true;
+        active.review_token = app.library.presented(
+            &active.question,
+            &active.prepared,
+            chrono::Utc::now().timestamp(),
+            LearningOrigin::Manual,
+        );
+        assert!(active.review_token.is_some());
+        apply_question(&window, &active.prepared);
+        app.bind_practice_window(&window, active.diagnostic_id, false);
+        app.practice.replace(Some(active));
+        window.show().unwrap();
+        adapter.set_size(MIN_CARD_SIZE);
+        window.invoke_focus_answer();
+        paint(&adapter);
+        (directory, app, window)
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_missing_review_token_is_visible_on_the_card_until_recording_recovers() {
+        let _adapter = software_window();
+        let (_directory, app, question) = practice_fixture();
+        let window = PracticeWindow::new().unwrap();
+        let mut active = session(&window);
+        active.question = question;
+        let blank = tempfile::tempdir().unwrap();
+        let store = Store::open(blank.path().to_owned()).unwrap();
+        let dormant = LibrarySession::new(Arc::new(store), Library::default());
+        active.present(&dormant, LearningOrigin::Manual);
+        assert!(window.get_learning_unavailable());
+        active.present(&app.library, LearningOrigin::Manual);
+        assert!(!window.get_learning_unavailable());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_late_write_error_never_marks_a_newer_card_unavailable() {
+        let (_directory, app, window) = choice_session();
+        let main = MainWindow::new().unwrap();
+        app.main_window.replace(Some(main.clone_strong()));
+        let id = app.practice.borrow().as_ref().unwrap().diagnostic_id;
+        app.report_review_failure(Some(id.wrapping_sub(1)), "earlier".into());
+        assert!(main.get_message().contains("earlier"));
+        assert!(!window.get_learning_unavailable());
+        app.report_review_failure(Some(id), "current".into());
+        assert!(main.get_message().contains("current"));
+        assert!(window.get_learning_unavailable());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn only_plain_digit_presses_answer_and_record_once() {
+        use slint::platform::WindowEvent::{KeyPressRepeated, KeyPressed, KeyReleased};
+        let (directory, _app, window) = choice_session();
+        let path = directory.path().join("learning_state.json");
+        let send = |event| window.window().dispatch_event(event);
+        send(KeyPressed {
+            text: Key::Control.into(),
+        });
+        send(KeyPressed { text: "1".into() });
+        send(KeyReleased { text: "1".into() });
+        send(KeyReleased {
+            text: Key::Control.into(),
+        });
+        send(KeyPressRepeated { text: "2".into() });
+        assert_eq!(window.get_feedback(), 0);
+        assert!(!path.exists());
+        send(KeyPressed { text: "1".into() });
+        assert_ne!(window.get_feedback(), 0);
+        let record = std::fs::read(&path).unwrap();
+        send(KeyPressRepeated { text: "2".into() });
+        assert_eq!(std::fs::read(path).unwrap(), record);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn feedback_waits_for_both_preview_and_resize_and_ignores_stale_dismissals() {
+        let (_directory, app, window) = choice_session();
+        window.set_question_image(slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+            slint::Rgba8Pixel,
+        >::new(20, 20)));
+        window.invoke_preview_question_image();
+        let old = app.image_preview.borrow().as_ref().unwrap().clone_strong();
+        let answer = app
+            .practice
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .prepared
+            .correct_index()
+            .unwrap();
+        window.invoke_choose_answer(answer as i32);
+        assert!(!app.card_close_timer.running());
+        old.invoke_dismiss();
+        assert!(app.card_close_timer.running());
+        window.invoke_preview_question_image();
+        assert!(!app.card_close_timer.running());
+        old.invoke_dismiss();
+        let current = app.image_preview.borrow().as_ref().unwrap().clone_strong();
+        window.set_resizing(true);
+        app.update_card_close_hold(7);
+        current.invoke_dismiss();
+        assert!(!app.card_close_timer.running());
+        window.set_resizing(false);
+        app.update_card_close_hold(7);
+        assert!(app.card_close_timer.running());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn changing_the_live_type_saves_the_preference_without_counting_cued_recall() {
+        let adapter = software_window();
+        let (directory, app, question) = practice_fixture();
+        let now = chrono::Utc::now().timestamp();
         let card = PracticeWindow::new().unwrap();
         card.global::<crate::Theme>()
             .set_motion(crate::MotionPreference::Reduced);
@@ -519,9 +752,8 @@ mod tests {
                 PreparedQuestion::new(&question.card, mode, &mut rand::rng()).unwrap();
             active.answer_cues_seen = mode != AnswerMode::Input;
             active.review_token =
-                app.learner
-                    .borrow_mut()
-                    .presented(&question, mode, now, LearningOrigin::Manual);
+                app.library
+                    .presented(&question, &active.prepared, now, LearningOrigin::Manual);
             assert!(active.review_token.is_some());
             apply_question(&card, &active.prepared);
             app.bind_practice_menu(&card, id);
@@ -544,6 +776,7 @@ mod tests {
         };
 
         present(10, AnswerMode::Input);
+        assert!(!card.get_cued_input());
         app.edit_structured_math(|math| {
             math.insert("x");
             true
@@ -576,6 +809,7 @@ mod tests {
 
         present(11, saved_mode());
         switch_to(AnswerMode::Input);
+        assert!(card.get_cued_input());
         assert!(card.get_input_math_mode());
         assert_eq!(&*card.get_prompt(), question.card.prompt);
         app.edit_structured_math(|math| {
@@ -711,6 +945,11 @@ mod tests {
             .iter()
             .find(|card| card.id.as_deref() == Some("product_rule"))
             .unwrap();
+        let power_derivative = calculus
+            .cards
+            .iter()
+            .find(|card| card.id.as_deref() == Some("power_derivative"))
+            .unwrap();
         let mut literal = code.clone();
         literal.answer = "x_i".into();
         literal.aliases.clear();
@@ -757,6 +996,8 @@ mod tests {
             (reciprocal, "ln(abs(x))+C", false, true, 1),
             (reciprocal, "ln(abs(x))+C", true, true, 1),
             (product_rule, "u'v+uv'", false, true, 1),
+            (power_derivative, r"\left(nx\right)^{n-1}", true, true, 2),
+            (power_derivative, r"n\cdot x^{n-1}", true, true, 1),
         ] {
             let window = PracticeWindow::new().unwrap();
             let mut scene = session(&window);
@@ -794,8 +1035,10 @@ mod tests {
                 }
             }
             assert_eq!(window.get_input_math_mode(), structured, "editing {input}");
+            assert!(app.has_pending_update_edits(), "editing {input}");
             key(&window, &adapter, Key::Return);
             assert_eq!(window.get_feedback(), feedback, "submitting {input}");
+            assert!(!app.has_pending_update_edits(), "submitted {input}");
             if !structured {
                 assert_eq!(window.get_answer_text(), input, "submitted text: {input}");
                 assert_eq!(window.get_input_preview().formula_width, 0.0);
@@ -804,6 +1047,151 @@ mod tests {
             window.hide().unwrap();
             app.practice.borrow_mut().take();
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn empty_answers_prompt_for_input_and_leave_the_same_card_ready_to_grade() {
+        use slint::platform::WindowEvent;
+
+        let adapter = software_window();
+        let (_directory, app, _) = practice_fixture();
+        for formula in [false, true] {
+            let window = PracticeWindow::new().unwrap();
+            let mut scene = session(&window);
+            scene.question.card.answer = "x".into();
+            scene.question.card.answer_latex = formula.then(|| "x".into());
+            scene.prepared =
+                PreparedQuestion::new(&scene.question.card, AnswerMode::Input, &mut rand::rng())
+                    .unwrap();
+            apply_question(&window, &scene.prepared);
+            app.bind_practice_window(&window, scene.diagnostic_id, false);
+            app.practice.replace(Some(scene));
+            app.prepare_practice_math();
+            window.set_show_practice_hints(false);
+            window.show().unwrap();
+            adapter.set_size(MIN_CARD_SIZE);
+            window.invoke_focus_practice();
+            paint(&adapter);
+
+            if !formula {
+                key(&window, &adapter, Key::Space);
+                assert_eq!(window.get_answer_text(), " ");
+            }
+            key(&window, &adapter, Key::Return);
+            let message = || {
+                if formula {
+                    window.global::<crate::MathInputState>().get_error()
+                } else {
+                    window.get_input_error()
+                }
+            };
+            assert!(!message().is_empty());
+            assert_eq!(window.get_feedback(), 0);
+            assert!(
+                app.practice
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .last_attempt
+                    .is_none()
+            );
+            assert!(!app.card_close_timer.running());
+
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: "x".into() });
+            assert!(message().is_empty());
+            key(&window, &adapter, Key::Return);
+            assert_eq!(window.get_feedback(), 1);
+            app.cancel_card_close();
+            window.hide().unwrap();
+            app.practice.borrow_mut().take();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn practice_keeps_a_missing_operand_editable_and_grades_only_the_completed_answer() {
+        let _adapter = software_window();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let library = Library::default();
+        let floating = Rc::new(FloatingWindow::new(&library.settings));
+        let app = App::new(store, library, floating).unwrap();
+        let window = PracticeWindow::new().unwrap();
+        let mut scene = session(&window);
+        scene.question.card.answer = "x+1".into();
+        scene.question.card.answer_latex = Some("x+1".into());
+        scene.prepared =
+            PreparedQuestion::new(&scene.question.card, AnswerMode::Input, &mut rand::rng())
+                .unwrap();
+        formula_presentation::apply_practice(&window, &scene.prepared, 1.0);
+        app.bind_practice_window(&window, scene.diagnostic_id, false);
+        app.practice.replace(Some(scene));
+        app.prepare_practice_math();
+        let math = window.global::<crate::MathInputState>();
+        math.invoke_committed("x".into());
+        math.invoke_committed("+".into());
+        window.invoke_submit_answer(window.get_answer_text());
+        assert_eq!(window.get_feedback(), 0);
+        assert!(math.get_open());
+        assert!(!math.get_error().is_empty());
+        assert!(app.has_pending_update_edits());
+        {
+            let practice = app.practice.borrow();
+            let scene = practice.as_ref().unwrap();
+            assert!(!scene.answered());
+            assert!(scene.last_attempt.is_none());
+        }
+        math.invoke_committed("1".into());
+        window.invoke_submit_answer(window.get_answer_text());
+        assert_eq!(window.get_feedback(), 1);
+        app.cancel_card_close();
+        let practice = app.practice.borrow();
+        let scene = practice.as_ref().unwrap();
+        assert!(scene.answered());
+        assert_eq!(
+            scene.last_attempt.as_ref().unwrap().math_latex.as_deref(),
+            Some("x+1")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_broken_reference_cannot_grade_the_fallback_label_or_end_practice() {
+        let _adapter = software_window();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let library = Library::default();
+        let floating = Rc::new(FloatingWindow::new(&library.settings));
+        let app = App::new(store, library, floating).unwrap();
+        let window = PracticeWindow::new().unwrap();
+        let mut scene = session(&window);
+        scene.question.card.answer = "x".into();
+        scene.question.card.answer_latex = Some(r"\frac{1}{}".into());
+        scene.prepared =
+            PreparedQuestion::new(&scene.question.card, AnswerMode::Input, &mut rand::rng())
+                .unwrap();
+        formula_presentation::apply_practice(&window, &scene.prepared, 1.0);
+        app.bind_practice_window(&window, scene.diagnostic_id, false);
+        app.practice.replace(Some(scene));
+        app.prepare_practice_math();
+        let math = window.global::<crate::MathInputState>();
+        math.invoke_committed("x".into());
+        assert!(app.has_pending_update_edits());
+        window.invoke_submit_answer(window.get_answer_text());
+        assert_eq!(window.get_feedback(), 0);
+        assert!(math.get_open());
+        assert!(!math.get_error().is_empty());
+        assert_eq!(window.get_answer_text(), "x");
+        let practice = app.practice.borrow();
+        let scene = practice.as_ref().unwrap();
+        assert!(!scene.answered());
+        assert!(scene.last_attempt.is_none());
     }
 
     #[test]
@@ -881,7 +1269,19 @@ mod tests {
             key(&window, &adapter, Key::Return);
             assert_eq!(window.get_feedback(), 0);
             assert!(!math.get_error().is_empty());
+            let message = math.get_error();
+            math.invoke_refresh_view();
+            assert_eq!(math.get_error(), message);
+            assert!(
+                app.practice
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .last_attempt
+                    .is_none()
+            );
             type_key("2");
+            assert!(math.get_error().is_empty());
             let completed = app
                 .structured_math
                 .borrow()
@@ -937,7 +1337,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                assert!(scene.finish_answer_feedback(result, None));
+                assert!(scene.finish_answer_feedback(result.grade().unwrap(), None));
             });
             let saved = Rc::new(RefCell::new(None));
             let received = saved.clone();
@@ -968,7 +1368,7 @@ mod tests {
             window.invoke_focus_answer();
             paint(&adapter);
             key(&window, &adapter, Key::Return);
-            assert!(scene.borrow().answered);
+            assert!(scene.borrow().answered());
             assert_eq!(window.get_feedback(), if correct { 1 } else { 2 });
             window.invoke_open_context_menu(
                 MIN_CARD_SIZE.width as f32 - 16.0,
@@ -1042,7 +1442,7 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(report["context"], serde_json::to_value(evidence).unwrap());
-        assert!(!scene.answered);
+        assert!(!scene.answered());
         assert!(!store.directory().join("learning_state.json").exists());
         window.hide().unwrap();
     }

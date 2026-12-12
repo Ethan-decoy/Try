@@ -6,10 +6,81 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub(crate) const PENDING_HISTORY: &str = "pending_history.json";
+pub(crate) const RECOVERY_MARKER: &str = ".try_recovery_pending.json";
+pub(crate) const PROFILE_FILES: [&str; 4] = [
+    "state.json",
+    "learning_state.json",
+    "update_check_state.json",
+    PENDING_HISTORY,
+];
+const LOCK_FILE: &str = "try.lock";
+const MANAGED_FOLDERS: [&str; 3] = ["media", "logs", "bug_reports"];
+
+// Decoding directly into typed fields retains duplicate field errors that
+// would be lost if we extracted the embedded media via serde_json::Value.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackDocument {
+    #[serde(flatten)]
+    pack: KnowledgePack,
+    #[serde(default, deserialize_with = "read_embedded_media")]
+    media: Option<BTreeMap<String, String>>,
+}
+
+fn read_embedded_media<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct Media;
+    impl<'de> Visitor<'de> for Media {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of image IDs to embedded PNG data")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = entries.next_entry::<String, String>()? {
+                if map.len() >= 128 || map.insert(key, value).is_some() {
+                    return Err(A::Error::custom(tr!("知识包包含多余或过多的图片资源。")));
+                }
+            }
+            Ok(map)
+        }
+    }
+    deserializer.deserialize_map(Media).map(Some)
+}
+
+// Known references, not a cache of image bytes or file health. A broken
+// reference may survive an unrelated save, but must not spread to other cards.
+type MediaRefs = BTreeMap<String, BTreeMap<String, String>>;
+
+fn media_refs(library: &Library) -> MediaRefs {
+    library
+        .packs
+        .iter()
+        .filter_map(|pack| {
+            let refs: BTreeMap<_, _> = pack
+                .cards
+                .iter()
+                .enumerate()
+                .filter_map(|(index, card)| {
+                    let image = card.prompt_image.as_ref()?;
+                    let key = card.id.clone().unwrap_or_else(|| format!("#{index}"));
+                    Some((key, image.clone()))
+                })
+                .collect();
+            (!refs.is_empty()).then(|| (pack.id.clone(), refs))
+        })
+        .collect()
+}
 
 pub struct Store {
     directory: PathBuf,
     _lock: File,
+    committed_media: Mutex<MediaRefs>,
 }
 
 impl Store {
@@ -21,7 +92,7 @@ impl Store {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("try.lock"))
+            .open(directory.join(LOCK_FILE))
             .map_err(|error| tr!("无法打开本地数据锁：{error}", error = error))?;
         lock.try_lock().map_err(|error| {
             tr!(
@@ -32,6 +103,7 @@ impl Store {
         Ok(Self {
             directory,
             _lock: lock,
+            committed_media: Mutex::default(),
         })
     }
 
@@ -46,19 +118,15 @@ impl Store {
     /// Embedded image bytes exist only during interchange, never in Library/state.json.
     pub fn import_pack(&self, path: &Path) -> AppResult<KnowledgePack> {
         let bytes = read_bounded(path, media::MAX_BUNDLE_BYTES)?;
-        let mut document: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let embedded = document.as_object_mut().and_then(|o| o.remove("media"));
-        if embedded.is_none() && bytes.len() as u64 > MAX_PACK_BYTES {
+        let document = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let PackDocument { pack, media } =
+            serde_json::from_slice(document).map_err(crate::knowledge::pack_json_error)?;
+        if media.as_ref().is_none_or(BTreeMap::is_empty) && bytes.len() as u64 > MAX_PACK_BYTES {
             return Err(tr!("这个知识包超过 2 MiB，请拆分后再导出。").into());
         }
-        let pack =
-            KnowledgePack::from_json(&serde_json::to_vec(&document).map_err(|e| e.to_string())?)?;
-        let images: BTreeMap<String, String> = embedded
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
+        pack.validate()?;
+        pack.check_export_size()?;
+        let images = media.unwrap_or_default();
         let referenced: BTreeSet<_> = pack
             .cards
             .iter()
@@ -95,19 +163,33 @@ impl Store {
         Ok(pack)
     }
 
+    /// A retry no longer has permission to replace whatever now occupies the path.
+    pub fn export_new_pack(&self, path: &Path, pack: &KnowledgePack) -> AppResult<()> {
+        self.export_portable(path, pack, WriteMode::CreateNew)
+    }
+
     pub fn export_portable_pack(&self, path: &Path, pack: &KnowledgePack) -> AppResult<()> {
+        self.export_portable(path, pack, WriteMode::Replace)
+    }
+
+    fn export_portable(&self, path: &Path, pack: &KnowledgePack, mode: WriteMode) -> AppResult<()> {
+        if managed_destination(&self.directory, path)
+            .map_err(|error| tr!("无法确认导出位置，请选择其他文件夹。{error}", error = error))?
+        {
+            return Err(
+                tr!("此位置由 Try 用于保存本地数据。请为知识包选择其他文件名或文件夹。").into(),
+            );
+        }
         let referenced: BTreeSet<_> = pack
             .cards
             .iter()
             .filter_map(|c| c.prompt_image.clone())
             .collect();
         if referenced.is_empty() {
-            return Self::export_pack(path, pack);
+            return Self::export_plain(path, pack, mode);
         }
         pack.validate()?;
-        if serde_json::to_vec(pack).map_err(|e| e.to_string())?.len() as u64 > MAX_PACK_BYTES {
-            return Err(tr!("这个知识包超过 2 MiB，请拆分后再导出。").into());
-        }
+        pack.check_export_size()?;
         let mut images = BTreeMap::new();
         let mut total = 0;
         if referenced.len() > 128 {
@@ -127,12 +209,23 @@ impl Store {
         if bytes.len() as u64 > media::MAX_BUNDLE_BYTES {
             return Err(tr!("知识包图片资源过大，请拆分知识包。").into());
         }
-        write_atomic(path, &bytes)
+        write_atomic_with(path, &bytes, mode)
     }
 
     pub fn load(&self) -> AppResult<Library> {
         let path = self.directory.join("state.json");
-        if !path.exists() {
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            // A missing state file is not a new installation if progress
+            // survived. Initializing the starter packs would orphan it.
+            if [PENDING_HISTORY, "learning_state.json"]
+                .iter()
+                .any(|name| self.directory.join(name).try_exists().unwrap_or(true))
+            {
+                return Err(tr!(
+                    "找不到题库配置，已保留练习记录。请先备份数据目录，再恢复对应的 state.json。\n{path}",
+                    path = self.directory.display()
+                ));
+            }
             let library = Library::default();
             self.save(&library)?;
             log::info!(target: "try::storage", "event=state_initialized packs={}", library.packs.len());
@@ -148,6 +241,7 @@ impl Store {
         })?;
         library.validate()?;
         let ids_changed = library.ensure_card_ids();
+        *self.committed_media.lock().unwrap() = media_refs(&library);
         let modes_changed = library.migrate_legacy_answer_modes();
         let configs_changed = library.migrate_legacy_practice_configs();
         let pause_changed = if let Some(enabled) = library.settings.reminders_enabled.take() {
@@ -181,30 +275,59 @@ impl Store {
 
     pub fn save(&self, library: &Library) -> AppResult<()> {
         library.validate()?;
-        for pack in &library.packs {
-            let ids: BTreeSet<_> = pack
-                .cards
+        self.save_state(library)
+    }
+
+    /// The session owns the unchanged, previously saved pack collection.
+    pub(crate) fn save_preferences(&self, library: &Library) -> AppResult<()> {
+        library.validate_preferences()?;
+        self.save_state(library)
+    }
+
+    fn save_state(&self, library: &Library) -> AppResult<()> {
+        let current = media_refs(library);
+        let mut committed = self.committed_media.lock().unwrap();
+        for (pack, refs) in &current {
+            let old = committed.get(pack);
+            if old == Some(refs) {
+                continue;
+            }
+            let added: BTreeSet<_> = refs
                 .iter()
-                .filter_map(|c| c.prompt_image.as_deref())
+                .filter(|(key, id)| old.and_then(|m| m.get(*key)) != Some(*id))
+                .map(|(_, id)| id)
                 .collect();
+            if added.is_empty() {
+                continue;
+            }
+            let ids: BTreeSet<_> = refs.values().collect();
             if ids.len() > 128 {
                 return Err(tr!("知识包包含多余或过多的图片资源。").into());
             }
             let mut total = 0;
             for id in ids {
-                total += self.media().size(id)?;
+                total += if added.contains(id) {
+                    // A same-sized but damaged old file must not spread to another card.
+                    self.media().read(id)?.len() as u64
+                } else {
+                    // Reserve the full quota for a still-missing old file.
+                    self.media().size(id).unwrap_or(media::MAX_IMAGE_BYTES)
+                };
             }
             if total > media::MAX_BUNDLE_MEDIA_BYTES as u64 {
                 return Err(tr!("知识包图片资源过大，请拆分知识包。").into());
             }
         }
-        let bytes = serde_json::to_vec_pretty(library).map_err(|error| error.to_string())?;
+        // Keep whitespace out of the local quota and synchronous writes.
+        // User-facing pack exports still use indentation when they fit.
+        let bytes = serde_json::to_vec(library).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(tr!("本地数据超过首版的 16 MiB 上限，请减少知识包。").into());
         }
         let result = write_atomic(&self.directory.join("state.json"), &bytes);
         match &result {
             Ok(()) => {
+                *committed = current;
                 log::debug!(target: "try::storage", "event=state_saved bytes={}", bytes.len())
             }
             Err(error) => {
@@ -221,6 +344,10 @@ impl Store {
     }
 
     pub fn export_pack(path: &Path, pack: &KnowledgePack) -> AppResult<()> {
+        Self::export_plain(path, pack, WriteMode::Replace)
+    }
+
+    fn export_plain(path: &Path, pack: &KnowledgePack, mode: WriteMode) -> AppResult<()> {
         pack.validate()?;
         let mut bytes = serde_json::to_vec_pretty(pack).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PACK_BYTES {
@@ -229,7 +356,7 @@ impl Store {
         if bytes.len() as u64 > MAX_PACK_BYTES {
             return Err(tr!("这个知识包超过 2 MiB，请拆分后再导出。").into());
         }
-        let result = write_atomic(path, &bytes);
+        let result = write_atomic_with(path, &bytes, mode);
         match &result {
             Ok(()) => log::info!(target: "try::storage",
                 "event=pack_exported cards={} bytes={}",
@@ -257,12 +384,77 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> AppResult<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    let parent = path
-        .parent()
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .unwrap_or(Path::new("."))
+}
+
+fn managed_entry(data: &Path, path: &Path) -> bool {
+    let Some(entry) = path
+        .strip_prefix(data)
+        .ok()
+        .and_then(|tail| tail.iter().next())
+    else {
+        return false;
+    };
+    let entry = entry.to_string_lossy();
+    // Normal Win32 file names ignore trailing spaces and periods. A stream
+    // suffix still refers to the file preceding the colon.
+    #[cfg(windows)]
+    let entry = entry
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.']);
+    PROFILE_FILES
+        .into_iter()
+        .chain([LOCK_FILE, RECOVERY_MARKER])
+        .chain(MANAGED_FOLDERS)
+        .any(|name| {
+            if cfg!(any(windows, target_os = "macos")) {
+                entry.eq_ignore_ascii_case(name)
+            } else {
+                entry == name
+            }
+        })
+}
+
+fn managed_destination(data: &Path, path: &Path) -> std::io::Result<bool> {
+    // Check both the selected entry (including managed folders that point
+    // elsewhere) and its resolved parent. The file itself may not exist yet.
+    let selected = std::path::absolute(path)?;
+    if !selected
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && managed_entry(&std::path::absolute(data)?, &selected)
+    {
+        return Ok(true);
+    }
+    let data = data.canonicalize()?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    if managed_entry(&data, &parent_directory(path).canonicalize()?.join(name)) {
+        return Ok(true);
+    }
+    // Resolve existing file aliases as well, including short names on Windows.
+    match path.canonicalize() {
+        Ok(target) => Ok(managed_entry(&data, &target)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+enum WriteMode {
+    Replace,
+    CreateNew,
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    write_atomic_with(path, bytes, WriteMode::Replace)
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], mode: WriteMode) -> AppResult<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(parent_directory(path))
         .map_err(|error| tr!("无法在目标目录创建临时文件：{error}", error = error))?;
     temporary
         .write_all(bytes)
@@ -271,7 +463,16 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
         .as_file()
         .sync_all()
         .map_err(|error| tr!("无法保存文件：{error}", error = error))?;
-    temporary.persist(path).map_err(|error| {
+    let result = match mode {
+        WriteMode::Replace => temporary.persist(path),
+        WriteMode::CreateNew => temporary.persist_noclobber(path),
+    };
+    result.map_err(|error| {
+        if matches!(mode, WriteMode::CreateNew)
+            && error.error.kind() == std::io::ErrorKind::AlreadyExists
+        {
+            return tr!("目标文件已存在。请重新导出并确认保存位置。").to_owned();
+        }
         tr!(
             "无法保存到 {p0}：{error}",
             p0 = path.display(),
@@ -284,6 +485,128 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_retry_only_creates_new_files_and_explicit_export_can_replace() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path().join("data")).unwrap();
+        let mut pack = Library::default().packs.remove(0);
+        let file = folder.path().join("pack.json");
+        store.export_new_pack(&file, &pack).unwrap();
+        assert_eq!(Store::read_pack(&file).unwrap(), pack);
+        fs::write(&file, b"newer file").unwrap();
+        pack.name = "Edited".into();
+        let error = store.export_new_pack(&file, &pack).unwrap_err();
+        assert_eq!(error, tr!("目标文件已存在。请重新导出并确认保存位置。"));
+        assert_eq!(fs::read(&file).unwrap(), b"newer file");
+        store.export_portable_pack(&file, &pack).unwrap();
+        assert_eq!(Store::read_pack(&file).unwrap(), pack);
+    }
+
+    #[test]
+    fn portable_export_preserves_existing_and_absent_profile_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let store = Store::open(data.clone()).unwrap();
+        let library = store.load().unwrap();
+        let mut pack = library.packs[0].clone();
+        pack.id = "state".into();
+        for name in [
+            "state.json",
+            "try.lock",
+            "learning_state.json",
+            "pending_history.json",
+            "update_check_state.json",
+            ".try_recovery_pending.json",
+        ] {
+            let target = data.join(name);
+            let before = fs::read(&target).ok();
+            assert!(
+                store.export_portable_pack(&target, &pack).is_err(),
+                "{name}"
+            );
+            assert!(store.export_new_pack(&target, &pack).is_err(), "{name}");
+            assert_eq!(fs::read(&target).ok(), before);
+            let external = folder.path().join(name);
+            store.export_portable_pack(&external, &pack).unwrap();
+            assert_eq!(Store::read_pack(&external).unwrap(), pack);
+        }
+        assert!(Store::open(data.clone()).is_err());
+        drop(store);
+        assert_eq!(Store::open(data).unwrap().load().unwrap(), library);
+    }
+
+    #[test]
+    fn portable_export_respects_managed_subfolders_and_allows_user_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let store = Store::open(data.clone()).unwrap();
+        let pack = Library::default().packs.remove(0);
+        for managed in ["media", "logs", "bug_reports"] {
+            let subfolder = data.join(managed);
+            fs::create_dir_all(subfolder.join("nested")).unwrap();
+            let existing = subfolder.join("existing.json");
+            fs::write(&existing, b"preserve").unwrap();
+            assert!(store.export_portable_pack(&existing, &pack).is_err());
+            assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+            let new = subfolder.join("nested/new.json");
+            assert!(store.export_portable_pack(&new, &pack).is_err());
+            assert!(!new.exists());
+        }
+        fs::create_dir(data.join("media_exports")).unwrap();
+        assert!(
+            store
+                .export_portable_pack(&data.join("media_exports/../state.json"), &pack)
+                .is_err()
+        );
+        for allowed in ["state_backup.json", "media_exports/state.json"] {
+            let file = data.join(allowed);
+            store.export_portable_pack(&file, &pack).unwrap();
+            assert_eq!(Store::read_pack(&file).unwrap(), pack);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn portable_export_recognizes_windows_profile_name_aliases() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let store = Store::open(data.clone()).unwrap();
+        let pack = Library::default().packs.remove(0);
+        for name in [
+            "STATE.JSON",
+            "state.json. ",
+            "Pending_History.JSON",
+            "state.json:other",
+        ] {
+            let target = folder.path().join("DATA").join(name);
+            assert!(
+                store.export_portable_pack(&target, &pack).is_err(),
+                "{name}"
+            );
+        }
+        assert!(!data.join("state.json").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn portable_export_checks_the_directory_behind_a_symbolic_link() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let store = Store::open(data.clone()).unwrap();
+        let pack = Library::default().packs.remove(0);
+        let alias = folder.path().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        assert!(
+            store
+                .export_portable_pack(&alias.join("state.json"), &pack)
+                .is_err()
+        );
+        assert!(!data.join("state.json").exists());
+        store
+            .export_portable_pack(&alias.join("export.json"), &pack)
+            .unwrap();
+    }
 
     #[test]
     fn media_pack_is_self_contained_and_state_keeps_only_resource_ids() {
@@ -310,10 +633,24 @@ mod tests {
         let raw_state = fs::read_to_string(store.directory().join("state.json")).unwrap();
         assert!(!raw_state.contains("data:image"));
         assert!(!raw_state.contains(&STANDARD.encode(&normalized.png)));
+        let state = store.directory().join("state.json");
+        assert!(
+            store
+                .export_portable_pack(&state, &library.packs[0])
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&state).unwrap(), raw_state);
         let bundle = target.path().join("images.json");
+        store.export_new_pack(&bundle, &library.packs[0]).unwrap();
+        let before_retry = fs::read(&bundle).unwrap();
+        let mut different = library.packs[0].clone();
+        different.name = "Changed".into();
+        assert!(store.export_new_pack(&bundle, &different).is_err());
+        assert_eq!(fs::read(&bundle).unwrap(), before_retry);
         store
             .export_portable_pack(&bundle, &library.packs[0])
             .unwrap();
+        assert_eq!(fs::read(&bundle).unwrap(), before_retry);
         let document: serde_json::Value =
             serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
         assert_eq!(document["media"].as_object().unwrap().len(), 1);
@@ -890,6 +1227,184 @@ mod tests {
     }
 
     #[test]
+    fn portable_and_plain_readers_agree_on_bom_duplicates_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_owned()).unwrap();
+        let path = dir.path().join("pack.json");
+        let json = r#"{"format":"try","schema_version":1,"id":"demo","name":"Demo","cards":[{"prompt":"Q","answer":"a"}]}"#;
+        fs::write(&path, format!("\u{feff}{json}")).unwrap();
+        assert_eq!(
+            Store::read_pack(&path).unwrap(),
+            store.import_pack(&path).unwrap()
+        );
+        for invalid in [
+            json.replace(r#""answer":"a""#, r#""answer":"b","answer":"a""#),
+            json.replace(r#""id":"demo""#, r#""id":"abc","id":"demo""#),
+            json.replace(r#""cards":"#, r#""extra":0,"cards":"#),
+            json.replace(r#""cards":"#, r#""media":null,"cards":"#),
+            json.replace(r#""cards":"#, r#""media":{},"media":{},"cards":"#),
+        ] {
+            fs::write(&path, &invalid).unwrap();
+            assert!(Store::read_pack(&path).is_err());
+            assert!(store.import_pack(&path).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn local_limit_counts_saved_json_bytes_and_an_oversized_edit_preserves_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let mut library = Library::default();
+        let mut pack = library.packs.remove(0);
+        let sample: crate::knowledge::Card =
+            serde_json::from_str(r#"{"prompt":"p","answer":"a"}"#).unwrap();
+        pack.cards = (0..2000)
+            .map(|i| {
+                let mut card = sample.clone();
+                card.id = Some(format!("c{i}"));
+                card.prompt = "p".repeat(760);
+                card
+            })
+            .collect();
+        library.packs = (0..10)
+            .map(|i| {
+                let mut copy = pack.clone();
+                copy.id = format!("pack_{i}");
+                copy
+            })
+            .collect();
+        library.settings.enabled_pack_ids.clear();
+        assert!(serde_json::to_vec_pretty(&library).unwrap().len() as u64 > MAX_STATE_BYTES);
+        let compact = serde_json::to_vec(&library).unwrap();
+        assert!(compact.len() as u64 <= MAX_STATE_BYTES);
+        store.save(&library).unwrap();
+        assert!(store.load().unwrap() == library);
+        let extra = "q".repeat(80);
+        for pack in &mut library.packs {
+            for card in &mut pack.cards {
+                card.prompt.push_str(&extra);
+            }
+        }
+        assert!(store.save(&library).unwrap_err().contains("16 MiB"));
+        assert!(fs::read(dir.path().join("state.json")).unwrap() == compact);
+    }
+
+    #[test]
+    fn pack_errors_show_a_location_or_field_without_echoing_large_values() {
+        use crate::i18n::{InterfaceLanguage, activate};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let path = dir.path().join("bad.json");
+        let prefix = r#"{"format":"try","schema_version":1,"id":"demo","name":"Demo","cards":"#;
+        for (language, syntax, list, end) in [
+            (InterfaceLanguage::Chinese, "第 2 行", "数组", "不完整"),
+            (InterfaceLanguage::English, "line 2", "array", "incomplete"),
+        ] {
+            activate(language);
+            for (json, expected) in [
+                (format!("{prefix}\n[?]}}"), syntax),
+                (
+                    format!("{prefix}\"{}\"}}", "private_value".repeat(1024)),
+                    list,
+                ),
+                (format!("{prefix}[{{\"prompt\":\"word\"}}]}}"), "answer"),
+                (format!("{prefix}["), end),
+            ] {
+                fs::write(&path, json).unwrap();
+                for result in [Store::read_pack(&path), store.import_pack(&path)] {
+                    let error = result.unwrap_err();
+                    assert!(error.len() <= 256 && !error.contains("private_value"));
+                    assert!(error.contains(expected), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_media_map_does_not_increase_the_plain_pack_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_owned()).unwrap();
+        let path = dir.path().join("pack.json");
+        let mut bytes = br#"{"format":"try","schema_version":1,"id":"demo","name":"Demo","cards":[],"media":{}}"#.to_vec();
+        bytes.resize(MAX_PACK_BYTES as usize + 1, b' ');
+        fs::write(&path, bytes).unwrap();
+        assert!(store.import_pack(&path).is_err());
+    }
+
+    #[test]
+    fn damaged_media_can_be_retained_but_not_assigned_to_another_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_owned()).unwrap();
+        let mut library = Library::default();
+        let id = "a".repeat(64);
+        fs::create_dir(dir.path().join("media")).unwrap();
+        fs::write(dir.path().join("media").join(format!("{id}.png")), b"bad").unwrap();
+        library.packs[0].cards[0].prompt_image = Some(id.clone());
+        fs::write(
+            dir.path().join("state.json"),
+            serde_json::to_vec(&library).unwrap(),
+        )
+        .unwrap();
+        let mut library = store.load().unwrap();
+        library.settings.feedback_seconds = 10;
+        store.save(&library).unwrap();
+        let mut bad = library.clone();
+        bad.packs[0].cards[1].prompt_image = Some(id);
+        assert!(store.save(&bad).is_err());
+        assert_eq!(store.load().unwrap(), library);
+    }
+
+    #[test]
+    fn metadata_edits_preserve_the_export_limit_and_allow_incremental_repairs() {
+        let mut pack = Library::default().packs.remove(0);
+        pack.id = "near_limit".into();
+        pack.name = "a".into();
+        pack.tag.clear();
+        pack.description.clear();
+        pack.cards = (0..1050)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id":format!("q{i}"),"prompt":"q".repeat(1000),"answer":"a".repeat(1000)
+                }))
+                .unwrap()
+            })
+            .collect();
+        // Fill the compact UTF-8 representation to exactly the limit.
+        let mut excess = serde_json::to_vec(&pack).unwrap().len() - MAX_PACK_BYTES as usize;
+        for card in &mut pack.cards {
+            let remove = excess.min(999);
+            card.prompt.truncate(1000 - remove);
+            excess -= remove;
+        }
+        assert_eq!(
+            serde_json::to_vec(&pack).unwrap().len() as u64,
+            MAX_PACK_BYTES
+        );
+        let mut library = Library::default();
+        library.import(pack.clone(), false).unwrap();
+        let id = &pack.id;
+        assert!(library.rename_pack(id, "新").is_err());
+        assert!(library.set_pack_tag(id, "tag").is_err());
+        assert!(library.set_pack_description(id, "about").is_err());
+        assert_eq!(library.packs.last().unwrap(), &pack);
+
+        // A pre-existing oversized pack remains editable in multiple steps.
+        library.packs.last_mut().unwrap().description = "old description".into();
+        library.set_pack_description(id, "old").unwrap();
+        assert!(library.set_pack_description(id, "longer").is_err());
+        let mut edited = pack.cards[0].clone();
+        edited.answer.pop();
+        library.save_card(id, Some("q0"), edited).unwrap();
+        assert!(
+            library
+                .save_card(id, Some("q0"), pack.cards[0].clone())
+                .is_err()
+        );
+        library.set_pack_description(id, "").unwrap();
+        library.packs.last().unwrap().check_export_size().unwrap();
+    }
+
+    #[test]
     fn near_limit_pack_exports_to_a_reimportable_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("large_export.json");
@@ -912,6 +1427,12 @@ mod tests {
         assert!(compact.len() as u64 <= MAX_PACK_BYTES);
         assert!(serde_json::to_vec_pretty(&pack).unwrap().len() as u64 > MAX_PACK_BYTES);
         let imported = KnowledgePack::from_json(&compact).unwrap();
+        // Import into the local library adds a stable ID per card. Reject an
+        // over-budget replacement before the original pack can be displaced.
+        let mut library = Library::default();
+        let before = library.clone();
+        assert!(library.import(imported.clone(), true).is_err());
+        assert_eq!(library, before);
         Store::export_pack(&path, &imported).unwrap();
         assert!(fs::metadata(&path).unwrap().len() <= MAX_PACK_BYTES);
         assert_eq!(Store::read_pack(&path).unwrap(), imported);

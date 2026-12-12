@@ -250,6 +250,61 @@ fn right_click_menu_routes_commands_once_and_escape_keeps_the_card() {
 }
 
 #[test]
+fn held_keys_cannot_activate_a_new_menu_or_an_unrelated_choice() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_prompt("True?".into());
+    card.set_answer_mode(2);
+    card.set_options(slint::ModelRc::new(slint::VecModel::from(vec![
+        AnswerOption {
+            label: "True".into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "False".into(),
+            ..Default::default()
+        },
+    ])));
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let received = actions.clone();
+    card.on_practice_action(move |action, _| received.borrow_mut().push(action));
+    let choice = Rc::new(Cell::new(None));
+    let selected = choice.clone();
+    card.on_choose_answer(move |index| selected.set(Some(index)));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_focus_practice();
+    let repeat = |key: Key| {
+        card.window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text: key.into() });
+        paint(&adapter);
+    };
+    key(&card, &adapter, Key::Menu);
+    repeat(Key::Return);
+    repeat(Key::Space);
+    assert!(
+        actions.borrow().is_empty(),
+        "Holding a key must not disable this question"
+    );
+    assert!(card.get_context_menu_open());
+    key(&card, &adapter, Key::DownArrow);
+    key(&card, &adapter, Key::Return);
+    let pause_menu_height = card.get_context_menu_height();
+    repeat(Key::Return);
+    assert_eq!(card.get_context_menu_height(), pause_menu_height);
+    key(&card, &adapter, Key::Escape);
+    key(&card, &adapter, Key::Tab);
+    repeat(Key::Space);
+    assert_eq!(choice.get(), None);
+    key(&card, &adapter, Key::Space);
+    assert_eq!(choice.get(), Some(0));
+    card.hide().unwrap();
+}
+
+#[test]
 fn hovering_answer_type_opens_choices_and_protects_the_draft() {
     let adapter = software_window();
     let card = PracticeWindow::new().unwrap();

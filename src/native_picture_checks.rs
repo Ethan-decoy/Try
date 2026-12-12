@@ -31,7 +31,7 @@ fn phase(checks: Rc<PictureChecks>, step: u8) {
                 }
                 1 => {
                     assert_eq!(
-                        app.editor_image.borrow().as_deref(),
+                        app.editor_image().as_deref(),
                         Some(checks.imported.id.as_str())
                     );
                     assert!(main_window(app).get_editor_picture_width() > 0.0);

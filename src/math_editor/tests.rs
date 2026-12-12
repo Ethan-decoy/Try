@@ -1,6 +1,63 @@
 use super::*;
 
 #[test]
+fn strict_import_preserves_accents_nested_in_structural_slots() {
+    for (latex, different) in [
+        (r"\frac{\overline{x}}{y}", r"\frac{x}{y}"),
+        (r"\sqrt{\overline{x}}", r"\sqrt{x}"),
+        (r"x^{\overline{y}}", r"x^{y}"),
+        (r"\frac{\overbrace{x+y}^{n}}{a}", r"\frac{x+y}{a}"),
+    ] {
+        let node = from_latex(latex).unwrap();
+        assert!(node.complete(), "{latex}");
+        assert!(crate::math_structure::same(latex, &node.tex()), "{latex}");
+        let mut field = Field::new("", "");
+        field.replace_formula(latex).unwrap();
+        let (_, saved) = field.content().unwrap();
+        assert!(crate::math_structure::same(&saved, latex));
+        assert!(crate::math_answer::matches_formula(latex, &saved, &[]));
+        assert!(!crate::math_answer::matches_formula(different, &saved, &[]));
+    }
+    for unfinished in [r"\frac{1}{}", r"\sqrt{}", r"x^{}"] {
+        assert!(!from_latex(unfinished).unwrap().complete(), "{unfinished}");
+    }
+}
+
+#[test]
+fn script_runs_and_minus_are_normalized_only_outside_quoted_text() {
+    let literal = r#"m² − H₂O "quoted" x⁻¹²"#;
+    let expression_text = r#""m² − H₂O \"quoted\" x⁻¹²"a₁₂⁻²−x²³"#;
+    let root = expression(expression_text).unwrap();
+    assert_eq!(root.children[0], Node::leaf(Kind::Text, literal));
+    assert_eq!(root.children[1], expression("a_(12)^(-2)").unwrap());
+    assert_eq!(root.children[2], Node::leaf(Kind::Literal, "-"));
+    assert_eq!(root.children[3], expression("x^(23)").unwrap());
+    assert_eq!(expression(&root.editor_input()).unwrap(), root);
+    assert_eq!(
+        crate::math_answer::recognize_inline(expression_text, true).unwrap(),
+        root
+    );
+}
+
+#[test]
+fn matrix_entry_checks_each_dimension_independently() {
+    for valid in [
+        "[[1],[2],[3],[4],[5],[6]]",
+        "[[1,2,3,4,5,6]]",
+        "cases(1,a,2,b,3,c,4,d,5,e,6,f)",
+    ] {
+        assert!(expression(valid).is_ok(), "{valid}");
+    }
+    for invalid in [
+        "[[1],[2],[3],[4],[5],[6],[7]]",
+        "[[1,2,3,4,5,6,7]]",
+        "cases(1,a,2,b,3,c,4,d,5,e,6,f,7,g)",
+    ] {
+        assert!(expression(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn bridge_saves_complete_formulas_without_dropping_or_rewriting_them() {
     for latex in [
         r"\binom{5}{2}",

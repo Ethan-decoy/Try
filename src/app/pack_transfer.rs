@@ -1,6 +1,6 @@
 //! Run portable pack I/O off the event loop. Only the App publishes library changes.
 use super::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
 #[derive(Clone)]
@@ -15,11 +15,25 @@ pub(super) enum TransferRequest {
     },
 }
 
+// Overwrite consent belongs to one native Save dialog, never to the stored
+// request. A retry still owns the original snapshot but cannot replace a file.
+#[derive(Clone, Copy)]
+enum ExportMode {
+    CreateNew,
+    ReplaceConfirmed,
+}
+
 impl TransferRequest {
-    fn run(&self, store: &Store) -> AppResult<Option<KnowledgePack>> {
+    fn run(&self, store: &Store, export: ExportMode) -> AppResult<Option<KnowledgePack>> {
         match self {
             Self::Import { path, .. } => store.import_pack(path).map(Some),
-            Self::Export { path, pack } => store.export_portable_pack(path, pack).map(|()| None),
+            Self::Export { path, pack } => {
+                match export {
+                    ExportMode::CreateNew => store.export_new_pack(path, pack)?,
+                    ExportMode::ReplaceConfirmed => store.export_portable_pack(path, pack)?,
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -32,10 +46,32 @@ impl TransferRequest {
 
     fn failure(&self, error: &str) -> String {
         match self {
-            Self::Import { .. } => tr!("导入失败。{error}", error = error),
-            Self::Export { .. } => tr!("导出失败。{error}", error = error),
+            Self::Import { path, .. } => tr!(
+                "未能导入「{file}」。{error}",
+                file = file_label(path),
+                error = error
+            ),
+            Self::Export { pack, .. } => tr!(
+                "未能导出「{pack}」。{error}",
+                pack = packs::single_line_label(&pack.name),
+                error = error
+            ),
         }
     }
+}
+
+fn file_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    packs::single_line_label(&name)
+}
+
+#[test]
+fn file_notices_occupy_one_line_without_losing_spaces_or_showing_the_directory() {
+    let path = Path::new("folder/part  1\r\n\nnotes.json");
+    assert_eq!(file_label(path), "part  1 notes.json");
 }
 
 #[derive(Default)]
@@ -49,6 +85,7 @@ pub(super) enum TransferState {
     Failed {
         request: TransferRequest,
         error: String,
+        language: i18n::Language,
     },
 }
 
@@ -96,19 +133,32 @@ impl App {
         let Some(pack) = pack else {
             return;
         };
-        let Some(mut path) = dialog
+        let Some(path) = dialog
             .set_file_name(format!("{}.json", pack.id))
             .save_file()
         else {
             return;
         };
-        if path.extension().is_none() {
+        self.export_dialog_selection(path, pack);
+    }
+
+    pub(super) fn export_dialog_selection(self: &Rc<Self>, mut path: PathBuf, pack: KnowledgePack) {
+        let mode = if path.extension().is_none() {
+            // Appending an extension changes the destination the user saw.
             path.set_extension("json");
-        }
-        self.start_pack_transfer(TransferRequest::Export {
-            path,
-            pack: Arc::new(pack),
-        });
+            ExportMode::CreateNew
+        } else if path.is_file() {
+            ExportMode::ReplaceConfirmed
+        } else {
+            ExportMode::CreateNew
+        };
+        self.dispatch_pack_transfer(
+            TransferRequest::Export {
+                path,
+                pack: Arc::new(pack),
+            },
+            mode,
+        );
     }
 
     fn pack_file_dialog(&self, title: &str) -> Option<rfd::FileDialog> {
@@ -128,6 +178,10 @@ impl App {
     }
 
     pub(super) fn start_pack_transfer(self: &Rc<Self>, request: TransferRequest) {
+        self.dispatch_pack_transfer(request, ExportMode::CreateNew);
+    }
+
+    fn dispatch_pack_transfer(self: &Rc<Self>, request: TransferRequest, export: ExportMode) {
         if self.pack_transfer.borrow().is_running()
             || !self
                 .main_window
@@ -149,7 +203,7 @@ impl App {
             .name("try-pack-transfer".into())
             .spawn(move || {
                 i18n::activate(language);
-                let _ = sender.send(job.run(&store));
+                let _ = sender.send(job.run(&store, export));
             })
         {
             self.finish_pack_transfer(Err(error.to_string()));
@@ -183,22 +237,32 @@ impl App {
             return;
         };
         self.pack_transfer_timer.stop();
-        let result = match result {
-            Ok(Some(pack)) => self.finish_import(
-                pack,
-                matches!(request, TransferRequest::Import { animated: true, .. }),
-            ),
-            Ok(None) => {
-                self.notify(tr!("已导出。"), false);
+        let result = match (&request, result) {
+            (TransferRequest::Import { animated, .. }, Ok(Some(pack))) => {
+                self.finish_import(pack, *animated)
+            }
+            (TransferRequest::Export { path, pack }, Ok(None)) => {
+                // A retry can finish while the user is viewing another pack.
+                self.notify(
+                    &tr!(
+                        "已将「{pack}」导出到 {file}",
+                        pack = packs::single_line_label(&pack.name),
+                        file = file_label(path)
+                    ),
+                    false,
+                );
                 Ok(())
             }
-            Err(error) => Err(error),
+            (_, Err(error)) => Err(error),
+            _ => Err(tr!("文件处理未完成，请重试。").into()),
         };
         if let Err(error) = result {
-            let error = request.failure(&error);
             log::warn!(target: "try::app", "event=pack_transfer_failed reason={error}");
-            self.pack_transfer
-                .replace(TransferState::Failed { request, error });
+            self.pack_transfer.replace(TransferState::Failed {
+                request,
+                error,
+                language: i18n::current_language(),
+            });
         }
         self.collect_media();
         self.refresh_pack_transfer();
@@ -220,9 +284,12 @@ impl App {
             self.refresh();
         } else {
             let id = pack.id.clone();
-            self.commit(|library| library.import(pack, false))?;
+            let message = tr!(
+                "已导入「{pack}」",
+                pack = packs::single_line_label(&pack.name)
+            );
+            self.commit_announced(|library| library.import(pack, false), &message)?;
             self.select_imported_pack(&id);
-            self.notify(tr!("已导入。"), false);
         }
         Ok(())
     }
@@ -232,14 +299,18 @@ impl App {
             return;
         };
         let replacement = pack.clone();
-        let result = self.commit(|library| library.import(pack, true));
+        let message = tr!(
+            "已替换「{pack}」",
+            pack = packs::single_line_label(&pack.name)
+        );
+        let result = self.commit_announced(|library| library.import(pack, true), &message);
         if result.is_ok() {
             self.select_imported_pack(&replacement.id);
         } else {
             self.pending_import.replace(Some(replacement));
             self.refresh();
         }
-        self.report(result, tr!("已替换。"));
+        self.report_error(result);
     }
 
     fn select_imported_pack(&self, id: &str) {
@@ -275,19 +346,32 @@ impl App {
         }
     }
 
-    fn refresh_pack_transfer(&self) {
+    pub(super) fn refresh_pack_transfer(&self) {
         let main = self.main_window.borrow();
         let Some(window) = main.as_ref() else {
             return;
         };
         let state = self.pack_transfer.borrow();
         let message = match &*state {
-            TransferState::Idle => "",
-            TransferState::Running { request, .. } => request.progress(),
-            TransferState::Failed { error, .. } => error,
+            TransferState::Idle => slint::SharedString::default(),
+            TransferState::Running { request, .. } => request.progress().into(),
+            TransferState::Failed {
+                request,
+                language,
+                error,
+            } => {
+                // The worker's diagnostic is already localized. Keep it for
+                // switching back, and never rerun a file operation on a locale change.
+                let detail = if *language == i18n::current_language() {
+                    error.as_str()
+                } else {
+                    tr!("请检查文件后重试。")
+                };
+                request.failure(detail).into()
+            }
         };
         window.set_pack_transfer_busy(state.is_running());
         window.set_pack_transfer_failed(matches!(*state, TransferState::Failed { .. }));
-        window.set_pack_transfer_message(message.into());
+        window.set_pack_transfer_message(message);
     }
 }

@@ -20,7 +20,7 @@ $taskInventory = Get-Content -LiteralPath $taskInventoryPath -Raw | ConvertFrom-
 $taskLockFile = Join-Path $taskRoot 'Cargo.lock'
 if ($taskInventory.format -ne 'try_third_party_inventory' -or $taskInventory.schema_version -ne 1 -or
     $taskInventory.lock_sha256 -ne (Get-FileHash -LiteralPath $taskLockFile).Hash.ToLowerInvariant()) {
-    throw 'Third-party inventory does not match Cargo.lock.'
+    throw "Third-party inventory does not match Cargo.lock. Run ./scripts/prepare_third_party.ps1 with the original -Targets and -OutputDirectory '$NoticesDirectory'. Use -Offline for cached documents or -FetchUpstream to download missing ones."
 }
 if (@($taskInventory.unresolved_components).Count -ne 0 -or @($taskInventory.packages).Count -eq 0) {
     throw 'Third-party inventory is incomplete.'

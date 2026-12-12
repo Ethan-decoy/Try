@@ -12,34 +12,40 @@ export component QuickAnswer inherits Rectangle {
     in property <bool> truth;
     in property <bool> enabled: true;
     in property <string> label;
-    private property <string> draft: root.value;
-    private property <bool> dirty;
-    private property <string> error;
+    in property <bool> dirty;
+    in property <string> pending-input;
+    in property <string> input-error;
+    in property <int> focus-request;
+    private property <string> draft: root.dirty ? root.pending-input : root.value;
+    private property <string> choice-error;
+    private property <string> error: root.dirty ? root.input-error : root.choice-error;
     private property <int> cursor;
     private property <bool> keyboard-used;
     private property <bool> input-focused: answer-input.has-focus;
     private property <length> field-height: root.mode == 2 ? 36px : max(36px, answer-label.preferred-height + 6px);
-    callback save(string) -> string;
+    callback stage(string) -> bool;
+    callback commit();
+    callback cancel();
     callback prepare-options();
     callback choose(int) -> string;
     preferred-height: root.field-height + (root.error == "" ? 4px : 26px);
     min-width: 0px; preferred-width: 0px;
     changed value => { if !root.dirty { root.draft = root.value; } }
-    changed identity => { root.cancel(); }
-    changed input-focused => { if !root.input-focused { root.commit(); } }
-    function commit() {
-        if root.dirty {
-            root.error = root.save(root.draft);
-            if root.error == "" { root.dirty = false; root.draft = root.value; }
-        }
+    changed identity => {
+        root.choice-error = "";
+        root.draft = root.dirty ? root.pending-input : root.value;
     }
-    function cancel() { root.dirty = false; root.error = ""; root.draft = root.value; }
+    changed dirty => { if !root.dirty { root.draft = root.value; } }
+    changed focus-request => { if root.dirty { answer-input.focus(); } }
+    changed input-focused => {
+        if !root.input-focused && root.dirty && root.input-error == "" { root.commit(); }
+    }
     function open-options(keyboard: bool) {
         root.prepare-options(); root.cursor = 0; root.keyboard-used = keyboard;
         choices.show();
     }
     function finish-choice() { choices.close(); if root.keyboard-used { choice-focus.focus(); } }
-    function pick(index: int) { root.error = root.choose(index); root.finish-choice(); }
+    function pick(index: int) { root.choice-error = root.choose(index); root.finish-choice(); }
 
     answer-field := Rectangle {
         x: 8px; y: 2px; width: parent.width - 16px; height: root.field-height;
@@ -60,10 +66,14 @@ export component QuickAnswer inherits Rectangle {
             vertical-alignment: center;
             opacity: !self.has-focus && !root.dirty ? 0 : 1;
             accessible-label: @tr("答案：") + root.label;
-            edited => { root.dirty = true; root.error = ""; }
-            accepted => { root.commit(); }
+            edited => { if !root.stage(self.text) { self.text = root.value; } }
+            accepted => { if root.dirty { root.commit(); } }
             key-pressed(event) => {
-                if event.text == Key.Escape { root.cancel(); return accept; }
+                if event.text == Key.Escape {
+                    if root.dirty { root.cancel(); }
+                    self.text = root.value;
+                    return accept;
+                }
                 return reject;
             }
         }
@@ -92,8 +102,8 @@ export component QuickAnswer inherits Rectangle {
     }
     if root.mode == 2 : HorizontalLayout {
         x: 8px; y: 2px; width: parent.width - 16px; height: 36px; spacing: 6px;
-        AnswerPick { glyph: @image-url("../assets/check_mark.svg"); symbol-only: true; compact: true; selected: root.truth; enabled: root.enabled; label: @tr("正确：") + root.label; activated => { root.error = root.choose(0); } }
-        AnswerPick { glyph: @image-url("../assets/cross_mark.svg"); symbol-only: true; compact: true; selected: !root.truth; enabled: root.enabled; label: @tr("不正确：") + root.label; activated => { root.error = root.choose(1); } }
+        AnswerPick { glyph: @image-url("../assets/check_mark.svg"); symbol-only: true; compact: true; selected: root.truth; enabled: root.enabled; label: @tr("正确：") + root.label; activated => { root.choice-error = root.choose(0); } }
+        AnswerPick { glyph: @image-url("../assets/cross_mark.svg"); symbol-only: true; compact: true; selected: !root.truth; enabled: root.enabled; label: @tr("不正确：") + root.label; activated => { root.choice-error = root.choose(1); } }
         Rectangle { horizontal-stretch: 1; }
     }
     if root.error != "" : Text {

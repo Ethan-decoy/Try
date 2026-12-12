@@ -3,12 +3,44 @@ use crate::knowledge::{
 };
 use crate::tr;
 use rand::{Rng, seq::SliceRandom};
+use std::collections::HashSet;
+
+/// A failed read can reveal more missing images, for example after copying
+/// a profile without its media folder. The hint applies to one draw only.
+pub trait ImageSource<T> {
+    fn load(&mut self, id: &str) -> AppResult<T>;
+
+    fn available_ids(&self) -> Option<HashSet<String>> {
+        None
+    }
+}
+
+impl<F, T> ImageSource<T> for F
+where
+    F: FnMut(&str) -> AppResult<T>,
+{
+    fn load(&mut self, id: &str) -> AppResult<T> {
+        self(id)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionKey {
     pub pack_id: String,
     pub card_id: String,
+}
+
+impl QuestionKey {
+    pub fn resolve<'a>(&self, library: &'a Library) -> Option<&'a Card> {
+        library
+            .packs
+            .iter()
+            .find(|pack| pack.id == self.pack_id)?
+            .cards
+            .iter()
+            .find(|card| card.id.as_deref() == Some(&self.card_id))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -24,39 +56,92 @@ pub fn select_question(
     previous: Option<&QuestionKey>,
     rng: &mut impl Rng,
 ) -> Option<Question> {
-    let differs = |pack: &KnowledgePack, card: &Card| {
-        previous.is_none_or(|key| {
-            key.pack_id != pack.id || Some(key.card_id.as_str()) != card.id.as_deref()
-        })
-    };
-    let available = library
-        .participating_cards()
-        .filter(|(pack, card)| differs(pack, card))
-        .count();
-    let exclude_previous = available > 0;
-    let count = if exclude_previous {
-        available
-    } else {
-        library.participating_cards().count()
-    };
-    if count == 0 {
+    select_uniform(
+        &library.participating_cards().collect::<Vec<_>>(),
+        previous,
+        rng,
+    )
+}
+
+fn select_uniform(
+    cards: &[(&KnowledgePack, &Card)],
+    previous: Option<&QuestionKey>,
+    rng: &mut impl Rng,
+) -> Option<Question> {
+    if cards.is_empty() {
         return None;
     }
-    let choice = rng.random_range(0..count);
-    library
-        .participating_cards()
-        .filter(|(pack, card)| !exclude_previous || differs(pack, card))
-        .nth(choice)
-        .map(|(pack, card)| Question {
-            key: QuestionKey {
-                pack_id: pack.id.clone(),
-                card_id: card
-                    .id
-                    .clone()
-                    .expect("local cards have stable identifiers"),
-            },
-            card: card.clone(),
+    let skip = previous.filter(|_| cards.len() > 1).and_then(|key| {
+        cards.iter().position(|(pack, card)| {
+            key.pack_id == pack.id && Some(key.card_id.as_str()) == card.id.as_deref()
         })
+    });
+    let choice = rng.random_range(0..cards.len() - usize::from(skip.is_some()));
+    let (pack, card) = cards[choice + usize::from(skip.is_some_and(|index| choice >= index))];
+    Some(Question {
+        key: QuestionKey {
+            pack_id: pack.id.clone(),
+            card_id: card
+                .id
+                .clone()
+                .expect("local cards have stable identifiers"),
+        },
+        card: card.clone(),
+    })
+}
+
+/// Uniform selection for display-only practice and unavailable learning profiles.
+pub fn select_available<T>(
+    library: &Library,
+    previous: Option<&QuestionKey>,
+    rng: &mut impl Rng,
+    images: impl ImageSource<T>,
+) -> AppResult<(Question, Option<T>)> {
+    with_available_image(
+        library.participating_cards().collect(),
+        |cards| select_uniform(cards, previous, rng),
+        |(_, card)| card,
+        images,
+    )
+}
+
+/// Retry the same policy on the remaining candidates. Remove all references
+/// to each failed image for this draw only, preserving candidate order.
+pub(crate) fn with_available_image<C, T>(
+    mut available: Vec<C>,
+    mut choose: impl FnMut(&[C]) -> Option<Question>,
+    card: impl Fn(&C) -> &Card,
+    mut images: impl ImageSource<T>,
+) -> AppResult<(Question, Option<T>)> {
+    let mut last_error = None;
+    while let Some(question) = choose(&available) {
+        let Some(id) = question.card.prompt_image.as_deref() else {
+            return Ok((question, None));
+        };
+        match images.load(id) {
+            Ok(image) => return Ok((question, Some(image))),
+            Err(error) => {
+                let before = available.len();
+                // Inspect the directory at most once, only after a read
+                // failed. Existing files still have to decode successfully.
+                let inventory = if last_error.is_none() {
+                    images.available_ids()
+                } else {
+                    None
+                };
+                available.retain(|candidate| {
+                    card(candidate).prompt_image.as_deref().is_none_or(|other| {
+                        other != id && inventory.as_ref().is_none_or(|ids| ids.contains(other))
+                    })
+                });
+                if available.len() == before {
+                    return Err(error);
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| tr!("请先在主窗口开启要练习的题目。").into()))
 }
 
 /// Prepared once per card. DPI changes only rasterize these contents again.
@@ -122,7 +207,7 @@ impl PreparedQuestion {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, (correct, option))| {
-                        (!correct && card.choice_matches_answer(option, true)).then_some(index)
+                        (!correct && card.choice_matches_answer(option)).then_some(index)
                     })
                     .collect();
                 result.options = choices.into_iter().map(|(_, option)| option).collect();

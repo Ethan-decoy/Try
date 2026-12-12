@@ -65,6 +65,7 @@ export component StructuredMathSurface inherits Rectangle {
     }
     changed plain-revision => { root.restore-plain(); }
     changed structured => {
+        root.hold-viewport = false;
         if root.structured { input.text = ""; }
         else { root.restore-plain(); }
     }
@@ -90,17 +91,38 @@ export component StructuredMathSurface inherits Rectangle {
     callback submitted();
     forward-focus: input;
     out property <bool> has-focus: input.has-focus;
-    out property <length> canvas-left: root.absolute-position.x + 12px - root.scroll-x * 1px;
+    out property <length> canvas-left: root.absolute-position.x + (root.structured ? 12px : 0px) - root.scroll-x * 1px;
     out property <length> canvas-top: root.absolute-position.y + root.image-y;
     out property <float> canvas-scale: 1;
     private property <bool> cursor-visible: true;
-    private property <length> plain-scroll;
-    private property <length> plain-width: max(0px, root.width - 24px);
-    private property <bool> plain-overflows: !root.structured && root.plain-width > 1px
-        && input.preferred-width > root.plain-width - 1px;
-    changed plain-overflows => { if !root.plain-overflows { root.plain-scroll = 0px; } }
-    private property <float> scroll-x: root.structured ? max(0, view.caret-x - (self.width / 1px - 42)) : 0;
-    private property <float> scroll-y: root.structured ? max(0, view.caret-y + view.caret-height - (self.height / 1px - 24)) : 0;
+    // The text input must span the full line. Moving a viewport-sized input
+    // off the card clips away its focus target, so the next edit is lost.
+    // Centered text needs room for the caret on both ends, including rounding.
+    private property <length> plain-line-width: max(root.width, input.preferred-width + 4px);
+    private property <length> plain-caret-x;
+    private property <length> previous-plain-scroll;
+    private property <length> plain-scroll: root.structured ? 0px
+        : clamp(clamp(root.previous-plain-scroll, root.plain-caret-x - root.width + 4px, root.plain-caret-x),
+            0px, root.plain-line-width - root.width);
+    changed plain-scroll => { root.previous-plain-scroll = root.plain-scroll; }
+    // Match SMI's viewport policy. While dragging inside the field each point
+    // must use the same document origin, even when the caret moves to an edge.
+    private property <bool> hold-viewport;
+    private property <float> previous-x;
+    private property <float> previous-y;
+    pure function visible-offset(previous: float, viewport: float, content: float,
+                                 start: float, span: float) -> float {
+        if !root.structured { return 0; }
+        let limit = max(0, content - viewport);
+        if root.hold-viewport { return clamp(previous, 0, limit); }
+        let center = start + (span - viewport) / 2;
+        let slack = max(0, (viewport - span) / 2 - 12);
+        return clamp(clamp(previous, center - slack, center + slack), 0, limit);
+    }
+    private property <float> scroll-x: visible-offset(previous-x, self.width / 1px - 30, view.content-width, view.caret-x, 0);
+    private property <float> scroll-y: visible-offset(previous-y, self.height / 1px, view.content-height, view.caret-y, view.caret-height);
+    changed scroll-x => { previous-x = scroll-x; }
+    changed scroll-y => { previous-y = scroll-y; }
     private property <length> image-y: max(0px, (self.height - view.content-height * 1px) / 2) - scroll-y * 1px;
     background: root.framed ? Theme.soft : transparent; border-radius: 7px;
     border-width: root.framed ? 1px : 0px; border-color: input.has-focus ? Theme.focus : Theme.border;
@@ -110,7 +132,8 @@ export component StructuredMathSurface inherits Rectangle {
         visible: root.structured;
         x: 12px - root.scroll-x * 1px; y: root.image-y;
         width: root.view.content-width * 1px; height: root.view.content-height * 1px;
-        source: root.view.image; image-fit: contain;
+        // Raster dimensions round independently. Keep both logical axes aligned with hit testing.
+        source: root.view.image; image-fit: fill;
     }
     if root.structured && input.has-focus && root.cursor-visible : Rectangle {
         x: 12px + (root.view.caret-x - root.scroll-x) * 1px;
@@ -119,9 +142,9 @@ export component StructuredMathSurface inherits Rectangle {
     }
     input := TextInput {
         x: root.structured ? 12px + (root.view.caret-x - root.scroll-x) * 1px
-            : 12px + (root.plain-overflows ? root.plain-scroll : 0px);
+            : -root.plain-scroll;
         y: root.structured ? root.image-y + root.view.caret-y * 1px : 0px;
-        width: root.structured ? max(16px, root.width - self.x - 12px) : root.plain-width;
+        width: root.structured ? max(16px, root.width - self.x - 12px) : root.plain-line-width;
         height: root.structured ? max(22px, root.view.caret-height * 1px) : root.height;
         enabled: root.enabled;
         color: Theme.ink; font-size: root.structured ? root.view.font-size * 1px : 22px;
@@ -140,18 +163,30 @@ export component StructuredMathSurface inherits Rectangle {
         cursor-position-changed(position) => {
             if !root.structured {
                 if !root.restoring { root.plain-position-changed(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset); }
-                if root.plain-overflows {
-                    root.plain-scroll = min(0px, clamp(root.plain-scroll, -position.x, self.width - position.x - 1px));
-                }
+                // Keep the offset relative to the text, independent of the
+                // centering margin that disappears when a card narrows.
+                root.plain-caret-x = max(0px, position.x - (self.width - self.preferred-width) / 2);
             }
         }
         key-pressed(event) => {
             root.cursor-visible = true;
-            if event.text == Key.Return { root.submitted(); return accept; }
+            // Slint maps Command to control on macOS. Meta is a separate key.
+            if root.structured && event.modifiers.meta { return accept; }
+            if event.text == Key.Return {
+                if !event.repeat { root.submitted(); }
+                return accept;
+            }
             if root.structured {
                 if event.text == Key.Escape { MathInputState.dismiss(); return accept; }
-                if root.command(event.text, event.modifiers.control || event.modifiers.meta, event.modifiers.shift, event.modifiers.alt) {
+                // A second cut with no selection would copy the remaining expression.
+                if event.repeat && event.modifiers.control && event.text.to-lowercase() == "x" { return accept; }
+                if root.command(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) {
                     return accept;
+                }
+                // Keep unhandled Ctrl+Alt shortcuts out of the native IME buffer.
+                if event.modifiers.control {
+                    let key = event.text.to-lowercase();
+                    if key == "c" || key == "x" || key == "v" || key == "z" || key == "y" { return accept; }
                 }
             } else if !event.modifiers.alt && (event.modifiers.control || event.modifiers.meta) {
                 if event.text == "z" || event.text == "Z" { root.plain-command(event.modifiers.shift ? "redo" : "undo"); return accept; }
@@ -163,19 +198,29 @@ export component StructuredMathSurface inherits Rectangle {
     TouchArea {
         enabled: root.structured && root.enabled;
         mouse-cursor: text;
+        function place(extend: bool) {
+            // Capture offsets even before the next scroll change callback.
+            root.previous-x = root.scroll-x;
+            root.previous-y = root.scroll-y;
+            root.hold-viewport = self.mouse-x >= 0px && self.mouse-x <= self.width
+                && self.mouse-y >= 0px && self.mouse-y <= self.height;
+            root.seek((self.mouse-x - 12px) / 1px + root.scroll-x, (self.mouse-y - root.image-y) / 1px, extend);
+        }
         pointer-event(event) => {
+            if !self.pressed { root.hold-viewport = false; }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                root.seek((self.mouse-x - 12px) / 1px + root.scroll-x, (self.mouse-y - root.image-y) / 1px, event.modifiers.shift);
+                self.place(event.modifiers.shift);
                 input.focus(); root.cursor-visible = true;
             }
         }
-        moved => { if self.pressed { root.seek((self.mouse-x - 12px) / 1px + root.scroll-x, (self.mouse-y - root.image-y) / 1px, true); } }
+        moved => { if self.pressed { self.place(true); } }
     }
     Timer { interval: 500ms; running: input.has-focus; triggered => { root.cursor-visible = !root.cursor-visible; } }
 }
 
 export component StructuredMathPad inherits Rectangle {
     out property <length> natural-height: layout.preferred-height;
+    out property <length> first-row-bottom: keys.absolute-position.y + keys.key-height;
     height: self.natural-height;
     vertical-stretch: 0;
     private property <bool> symbols-page;
@@ -222,11 +267,12 @@ export component StructuredMathPad inherits Rectangle {
             private property <int> count: root.displayed-keys.length;
             private property <int> columns: root.symbols-page && self.visible-width < 360px ? 3 : 4;
             private property <length> row-pitch: 40px;
+            private property <length> key-height: self.row-pitch - 4px;
             content-height: ceil(self.count / self.columns) * self.row-pitch;
             for index in self.count : Rectangle {
                 x: mod(index, parent.columns) * (parent.content-width / parent.columns);
                 y: floor(index / parent.columns) * parent.row-pitch;
-                width: parent.content-width / parent.columns - 4px; height: parent.row-pitch - 4px;
+                width: parent.content-width / parent.columns - 4px; height: parent.key-height;
                 private property <string> label: root.displayed-keys[index].label;
                 private property <string> token: root.displayed-keys[index].token;
                 private property <string> hint: root.displayed-keys[index].hint;
@@ -255,7 +301,6 @@ export component StructuredMathPad inherits Rectangle {
             ToolButton { height: 28px; glyph: @image-url("../assets/redo.svg"); icon-only: true; name: @tr("重做"); enabled: MathInputState.formula.can-redo; activated => { root.press("key:redo"); } }
             ToolButton { height: 28px; label: @tr("清空"); name: @tr("清空此输入框"); font-size: 14px; destructive: true; enabled: MathInputState.formula.has-content; activated => { root.press("key:clear"); } }
         }
-        if !MathInputState.practice && MathInputState.error != "" : Text { text: MathInputState.error; color: Theme.wrong-ink; font-size: 12px; wrap: word-wrap; }
         if !MathInputState.practice : HorizontalLayout {
             height: 32px; spacing: 8px;
             ToolButton { label: @tr("取消"); name: self.label; font-size: 14px; border-width: 1px; border-color: Theme.border;
@@ -278,8 +323,11 @@ export component StructuredMathPad inherits Rectangle {
 
 export component StructuredMathPane inherits Rectangle {
     height: layout.preferred-height;
-    // Reveal once after expansion; subsequent manual scrolling stays untouched.
-    Timer {
+    // Only an explicit return to the input should override manual scrolling.
+    // Pad buttons refocus the caret on every press, so use the host request.
+    in property <int> restore-request;
+    changed restore-request => { reveal-input.running = true; }
+    reveal-input := Timer {
         interval: 1ms; running: true;
         triggered => { MathInputState.reveal(root.absolute-position.y / 1px, root.height / 1px); self.running = false; }
     }
@@ -287,6 +335,10 @@ export component StructuredMathPane inherits Rectangle {
         spacing: 10px;
         StructuredMathSurface {
             height: max(64px, min(128px, MathInputState.formula.content-height * 1px + 24px)); vertical-stretch: 0;
+        }
+        if MathInputState.error != "" : Text {
+            text: MathInputState.error; color: Theme.wrong-ink; font-size: 12px; wrap: word-wrap;
+            accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
         }
         StructuredMathPad { }
     }

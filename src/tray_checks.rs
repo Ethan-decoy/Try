@@ -427,7 +427,7 @@ fn phase(checks: Rc<TrayChecks>, step: u8) {
                 15 => {
                     assert!(app.main_window.borrow().is_none());
                     assert!(app.practice.borrow().is_none());
-                    assert!(app.knowledge_only.get());
+                    assert!(app.knowledge_only());
                     assert!(app.tray.get_knowledge_only());
                     assert!(app.store.load().unwrap().settings.knowledge_only);
                     let nodes = inspect_menu(&checks.output.join("menu_knowledge_en.json"));
@@ -470,7 +470,7 @@ fn phase(checks: Rc<TrayChecks>, step: u8) {
                         app.main_window.borrow().is_none(),
                         "Manual practice returns to the tray"
                     );
-                    assert!(app.knowledge_only.get());
+                    assert!(app.knowledge_only());
                     assert!(app.tray.get_knowledge_only());
                     let saved = app.store.load().unwrap();
                     let expected = checks.saved.borrow().as_ref().unwrap().clone();

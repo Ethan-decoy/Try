@@ -130,15 +130,17 @@ fn connect_library(app: &Rc<App>, window: &MainWindow) {
     let weak = Rc::downgrade(app);
     window.on_select_pack(move |index| {
         if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
             && index >= 0
             && (index as usize) < app.library.borrow().packs.len()
         {
-            app.selected_pack.set(index as usize);
+            let previous = app.selected_pack.replace(index as usize);
             if let Some(window) = app.main_window.borrow().as_ref() {
                 window.set_current_tab(0);
-                window.set_question_scroll_y(0.0);
-                window.invoke_reset_overview();
-                app.refresh_library_view(window, &app.library.borrow());
+                if previous != index as usize {
+                    app.refresh_library_view(window, &app.library.borrow());
+                    window.invoke_reset_overview();
+                }
             }
         }
     });
@@ -162,13 +164,17 @@ fn connect_library(app: &Rc<App>, window: &MainWindow) {
     });
     let weak = Rc::downgrade(app);
     window.on_create_pack(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.open_editor(None, true, None);
         }
     });
     let weak = Rc::downgrade(app);
     window.on_set_all_answer_modes(move |index| {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             let Some(mode) = usize::try_from(index)
                 .ok()
                 .and_then(|index| AnswerMode::ALL.get(index).copied())
@@ -182,15 +188,16 @@ fn connect_library(app: &Rc<App>, window: &MainWindow) {
                 .get(app.selected_pack.get())
                 .map(|pack| pack.id.clone());
             if let Some(id) = selection {
-                let result = app.commit(|library| library.set_all_answer_modes(&id, mode));
-                app.report(result, "");
+                let result =
+                    app.commit_preferences(|library| library.set_all_answer_modes(&id, mode));
+                app.report_error(result);
             }
         }
     });
     let weak = Rc::downgrade(app);
     window.on_toggle_knowledge_mode(move || {
         if let Some(app) = weak.upgrade() {
-            app.set_knowledge_mode(!app.knowledge_only.get());
+            app.set_knowledge_mode(!app.knowledge_only());
         }
     });
     let weak = Rc::downgrade(app);
@@ -213,25 +220,33 @@ fn connect_library(app: &Rc<App>, window: &MainWindow) {
     });
     let weak = Rc::downgrade(app);
     window.on_set_card_answer_mode(move |row, mode| {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.set_card_answer_mode(row, mode);
         }
     });
     let weak = Rc::downgrade(app);
     window.on_import_pack(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.import_pack();
         }
     });
     let weak = Rc::downgrade(app);
     window.on_export_pack(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.export_pack();
         }
     });
     let weak = Rc::downgrade(app);
     window.on_retry_pack_transfer(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.retry_pack_transfer();
         }
     });
@@ -243,7 +258,9 @@ fn connect_library(app: &Rc<App>, window: &MainWindow) {
     });
     let weak = Rc::downgrade(app);
     window.on_delete_pack(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.request_delete_pack();
         }
     });
@@ -281,13 +298,17 @@ fn connect_library(app: &Rc<App>, window: &MainWindow) {
 fn connect_editor(app: &Rc<App>, window: &MainWindow) {
     let weak = Rc::downgrade(app);
     window.on_edit_card(move |index| {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.open_editor(Some(index), false, None);
         }
     });
     let weak = Rc::downgrade(app);
     window.on_add_card(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.open_editor(None, false, None);
         }
     });
@@ -311,7 +332,9 @@ fn connect_editor(app: &Rc<App>, window: &MainWindow) {
     });
     let weak = Rc::downgrade(app);
     window.on_delete_row(move |index| {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.commit_quick_draft()
+        {
             app.request_delete_row(index);
         }
     });
@@ -325,6 +348,16 @@ fn connect_editor(app: &Rc<App>, window: &MainWindow) {
     window.on_cancel_card_delete(move || {
         if let Some(app) = weak.upgrade() {
             app.cancel_delete_card();
+        }
+    });
+    let weak = Rc::downgrade(app);
+    window.on_resolve_judgment(move |choice| {
+        if let Some(app) = weak.upgrade() {
+            app.resolve_judgment(match choice {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            });
         }
     });
     let weak = Rc::downgrade(app);
@@ -382,6 +415,18 @@ fn connect_math(app: &Rc<App>, window: &MainWindow) {
     window.on_request_row_formula(move |index| {
         if let Some(app) = weak.upgrade() {
             app.queue_row_render(index);
+        }
+    });
+    let weak = Rc::downgrade(app);
+    window.on_begin_quick_answer(move |pack_id, card_id| {
+        if let Some(app) = weak.upgrade() {
+            app.begin_quick_answer(pack_id.as_str(), card_id.as_str());
+        }
+    });
+    let weak = Rc::downgrade(app);
+    window.on_cancel_quick_answer(move || {
+        if let Some(app) = weak.upgrade() {
+            app.quick_version.borrow_mut().take();
         }
     });
     let weak = Rc::downgrade(app);
@@ -452,7 +497,7 @@ fn connect_math(app: &Rc<App>, window: &MainWindow) {
         if let Some(app) = weak.upgrade()
             && let Some(window) = app.main_window.borrow().as_ref()
             && let Ok(index) = usize::try_from(window.get_math_active_field())
-            && let Some(field) = app.math_fields.borrow_mut().get_mut(index)
+            && let Some(field) = app.editor_fields_mut().get_mut(index)
             && field.input() == input.as_str()
         {
             field.set_text_selection(anchor.max(0) as usize, caret.max(0) as usize);
@@ -479,7 +524,7 @@ fn connect_math(app: &Rc<App>, window: &MainWindow) {
         }
     });
     let weak = Rc::downgrade(app);
-    app.bind_structured_math(window.global::<crate::MathInputState>());
+    app.bind_structured_math(window.global::<crate::MathInputState>(), None);
     let reveal_window = window.as_weak();
     window
         .global::<crate::MathInputState>()
@@ -572,11 +617,7 @@ fn connect_math(app: &Rc<App>, window: &MainWindow) {
 
 fn connect_settings(app: &Rc<App>, window: &MainWindow) {
     let weak = Rc::downgrade(app);
-    window.on_set_pause(move |minutes| {
-        if let Some(app) = weak.upgrade() {
-            app.set_pause(minutes);
-        }
-    });
+    window.on_set_pause(move |minutes| weak.upgrade().is_some_and(|app| app.set_pause(minutes)));
     let weak = Rc::downgrade(app);
     window.on_choose_interval(move |index| {
         if let Some(app) = weak.upgrade() {
@@ -619,22 +660,13 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
         }
     });
     let weak = Rc::downgrade(app);
-    window.on_set_interval(move |value| {
-        if let Some(app) = weak.upgrade() {
-            app.set_interval(value);
-        }
-    });
+    window.on_set_interval(move |value| weak.upgrade().is_some_and(|app| app.set_interval(value)));
     let weak = Rc::downgrade(app);
-    window.on_set_feedback(move |value| {
-        if let Some(app) = weak.upgrade() {
-            app.set_feedback(value);
-        }
-    });
+    window.on_set_feedback(move |value| weak.upgrade().is_some_and(|app| app.set_feedback(value)));
     let weak = Rc::downgrade(app);
     window.on_set_knowledge_duration(move |value| {
-        if let Some(app) = weak.upgrade() {
-            app.set_knowledge_duration(value);
-        }
+        weak.upgrade()
+            .is_some_and(|app| app.set_knowledge_duration(value))
     });
     let weak = Rc::downgrade(app);
     window.on_set_autostart(move |enabled| {
@@ -647,11 +679,11 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
         if let Some(app) = weak.upgrade()
             && let Some(language) = InterfaceLanguage::from_index(index)
         {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.interface_language = language;
                 Ok(())
             });
-            app.report(result, "");
+            app.report_error(result);
         }
     });
     let weak = Rc::downgrade(app);
@@ -659,11 +691,11 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
         if let Some(app) = weak.upgrade()
             && let Some(appearance) = Appearance::from_index(index)
         {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.appearance = appearance;
                 Ok(())
             });
-            app.report(result, "");
+            app.report_error(result);
         }
     });
     let weak = Rc::downgrade(app);
@@ -685,16 +717,22 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
         }
     });
     let weak = Rc::downgrade(app);
+    window.on_discard_quiet_range(move || {
+        if let Some(app) = weak.upgrade() {
+            app.discard_quiet_range();
+        }
+    });
+    let weak = Rc::downgrade(app);
     window.on_set_corner(move |index| {
         if let Some(app) = weak.upgrade()
             && let Some(corner) = PopupCorner::from_index(index)
         {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.popup_corner = corner;
                 library.settings.popup_position = None;
                 Ok(())
             });
-            app.report(result, "");
+            app.report_error(result);
         }
     });
     let weak = Rc::downgrade(app);
@@ -706,27 +744,27 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
     let weak = Rc::downgrade(app);
     window.on_reset_card_size(move || {
         if let Some(app) = weak.upgrade() {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.practice_card_size = None;
                 Ok(())
             });
-            app.report(result, "");
+            app.report_error(result);
         }
     });
     let weak = Rc::downgrade(app);
     window.on_set_show_pack_tags(move |enabled| {
         if let Some(app) = weak.upgrade() {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.show_pack_tags = enabled;
                 Ok(())
             });
-            app.report(result, "");
+            app.report_error(result);
         }
     });
     let weak = Rc::downgrade(app);
     window.on_set_show_practice_hints(move |enabled| {
         if let Some(app) = weak.upgrade() {
-            if let Err(error) = app.save_library_edit(|library| {
+            if let Err(error) = app.save_preferences(|library| {
                 library.settings.show_practice_hints = enabled;
                 Ok(())
             }) {
@@ -739,13 +777,12 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
             if let Some(session) = app.practice.borrow().as_ref() {
                 session.window.set_show_practice_hints(enabled);
             }
-            app.report(Ok(()), "");
         }
     });
     let weak = Rc::downgrade(app);
     window.on_set_interface_animations(move |enabled| {
         if let Some(app) = weak.upgrade() {
-            if let Err(error) = app.save_library_edit(|library| {
+            if let Err(error) = app.save_preferences(|library| {
                 library.settings.interface_animations = enabled;
                 Ok(())
             }) {
@@ -756,30 +793,29 @@ fn connect_settings(app: &Rc<App>, window: &MainWindow) {
                 window.set_interface_animations(enabled);
             }
             app.sync_appearance();
-            app.report(Ok(()), "");
         }
     });
     let weak = Rc::downgrade(app);
     window.on_set_focus_on_reminder(move |enabled| {
         if let Some(app) = weak.upgrade() {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.focus_on_reminder = enabled;
                 Ok(())
             });
-            app.report(result, "");
+            app.report_error(result);
         }
     });
     let weak = Rc::downgrade(app);
     window.on_set_auto_check_updates(move |enabled| {
         if let Some(app) = weak.upgrade() {
-            let result = app.commit(|library| {
+            let result = app.commit_preferences(|library| {
                 library.settings.auto_check_updates = enabled;
                 Ok(())
             });
             if result.is_ok() {
                 app.arm_automatic_update_check(true);
             }
-            app.report(result, "");
+            app.report_error(result);
         }
     });
 }

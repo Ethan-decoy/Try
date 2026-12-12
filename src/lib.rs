@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod knowledge;
 pub mod learning;
 pub mod learning_store;
+pub mod library_session;
 pub mod math_answer;
 pub mod math_editor;
 pub mod math_latex;

@@ -182,17 +182,21 @@ pub fn from_latex(tex: &str) -> Result<Node, String> {
         })
     }
     let canonical = crate::math_structure::canonical(tex);
+    if let Some(source) = canonical.as_deref().filter(|s| s.contains(r"\mathop{")) {
+        // Keep the edited base and limit placement together for SMI rendering.
+        return Ok(Node::leaf(Kind::Raw, source));
+    }
     let compatible = crate::math_latex::compatible_latex(canonical.as_deref().unwrap_or(tex));
     let ast = latex_rust::parse(&compatible).map_err(|e| e.to_string())?;
     let node = convert(ast).unwrap_or_else(|| Node::leaf(Kind::Raw, compatible.as_ref()));
-    // Some display-parser nodes erase distinctions (notably binomial versus
-    // fraction). Keep a complete original whenever conversion is not lossless.
+    // The display parser can both erase structure and invent empty slots
+    // (e.g. a nested \overline treated as \over). Only a strict editor export
+    // can override a missing slot. Actual unfinished drafts have no such export.
     if node.kind != Kind::Raw
-        && node.complete()
-        && canonical.as_ref().is_some_and(|tex| !tex.trim().is_empty())
-        && !crate::math_structure::same(&compatible, &node.tex())
+        && let Some(source) = canonical.as_deref().filter(|s| !s.trim().is_empty())
+        && (!node.complete() || !crate::math_structure::same(&compatible, &node.tex()))
     {
-        return Ok(Node::leaf(Kind::Raw, compatible.as_ref()));
+        return Ok(Node::leaf(Kind::Raw, source));
     }
     Ok(node)
 }

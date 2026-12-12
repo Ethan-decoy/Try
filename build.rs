@@ -43,10 +43,18 @@ fn math_caption_font_library() -> std::path::PathBuf {
         "import {:?};\nexport global MathCaptionFont {{ out property <string> family: \"STIX Two Math\"; }}\n",
         font.to_string_lossy().replace('\\', "/")
     );
-    if std::fs::read_to_string(&module).ok().as_deref() != Some(source.as_str()) {
-        std::fs::write(&module, source).expect("Math caption font module must be writable");
-    }
+    write_generated_text(&module, &source);
     module
+}
+
+// Slint reports the generated font module and gettext catalog as inputs.
+// Rewriting unchanged inputs after Cargo's build timestamp invalidates the
+// next invocation and forces another complete desktop link.
+fn write_generated_text(path: &std::path::Path, text: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
+        std::fs::write(path, text)
+            .unwrap_or_else(|error| panic!("Failed to write {}: {error}", path.display()));
+    }
 }
 
 fn compile_translations() -> std::path::PathBuf {
@@ -119,8 +127,8 @@ fn compile_translations() -> std::path::PathBuf {
         rust.push_str(&format!("{source} => {translation},\n"));
     }
     rust.push_str("_ => source, } }\n");
-    std::fs::write(directory.join("try.po"), po).expect("Bundled translations must be saved");
-    std::fs::write(output.join("i18n_catalog.rs"), rust).expect("Rust translations must be saved");
+    write_generated_text(&directory.join("try.po"), &po);
+    write_generated_text(&output.join("i18n_catalog.rs"), &rust);
     bundled
 }
 

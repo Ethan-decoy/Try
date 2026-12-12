@@ -172,6 +172,8 @@ component MathComposer inherits Rectangle {
     callback measured-height(length);
     in property <int> focus-request;
     in property <bool> animate-opening;
+    in property <bool> compact;
+    private property <bool> show-tools: root.formula-field || root.has-formula;
     out property <length> natural-height: editor.preferred-height;
     height: root.natural-height;
     opacity: opening.alpha;
@@ -197,8 +199,8 @@ component MathComposer inherits Rectangle {
     }
     opening := EntranceMotion { play-on-init: root.animate-opening; duration: 170ms; }
     editor := VerticalLayout {
-        padding: 12px;
-        spacing: root.formula-field || root.has-formula ? 10px : 0px;
+        padding: root.show-tools ? 12px : 0px;
+        spacing: root.show-tools ? 10px : 0px;
         if root.formula-field : HorizontalLayout {
             spacing: 4px;
             if root.has-formula : ToolButton { width: 32px; horizontal-stretch: 0; label: @tr("文"); name: @tr("加入文字"); activated => { root.apply-tool("text"); } }
@@ -288,28 +290,33 @@ component MathComposer inherits Rectangle {
             Rectangle { horizontal-stretch: 1; background: transparent; }
         }
         Rectangle {
-            height: root.text-mode ? 62px : 42px;
-            background: Theme.soft;
+            height: root.show-tools ? (root.text-mode ? 62px : 42px) : root.compact ? 56px : 64px;
+            background: transparent;
             border-radius: 4px;
-            border-width: 1px;
+            border-width: root.show-tools ? 1px : 0px;
             border-color: editor-input.has-focus ? Theme.focus : Theme.border;
             clip: true;
             editor-input := FormulaInput {
-                x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px;
+                x: root.show-tools ? 10px : 12px;
+                y: root.show-tools ? 8px : 6px;
+                width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
                 input: root.input;
                 text-mode: root.text-mode;
                 position: root.position;
                 navigation: root.navigation;
                 structural-navigation: root.has-formula;
-                font-size: 14px;
+                font-size: root.show-tools ? 14px : 16px;
                 edited(value) => { root.input = value; root.edited(value); }
                 position-changed(value, anchor, caret) => { root.position-changed(value, anchor, caret); }
                 command(value) => { root.apply-tool(value); }
             }
         }
         if root.error != "" : VerticalLayout {
-            padding-top: root.formula-field || root.has-formula ? 0px : 8px;
-            Text { text: root.error; color: Theme.wrong-ink; wrap: word-wrap; font-size: 12px; }
+            padding-top: root.show-tools ? 0px : 8px;
+            Text {
+                text: root.error; color: Theme.wrong-ink; wrap: word-wrap; font-size: 12px;
+                accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+            }
         }
     }
 }
@@ -319,6 +326,9 @@ export component ContentField inherits Rectangle {
     in property <[MathTool]> symbols;
     in property <AnswerOption> preview;
     in property <bool> active;
+    in property <bool> compact;
+    in property <bool> invalid;
+    in property <string> label;
     in property <int> focus-request;
     in property <bool> default-focus;
     in property <bool> resize-with-motion;
@@ -348,11 +358,11 @@ export component ContentField inherits Rectangle {
     callback undo(bool);
     callback resize-grid(int, int);
     callback canvas-layout(float, float, float);
-    private property <length> composer-height: 86px;
+    private property <length> composer-height: root.compact ? 56px : 64px;
     private property <length> structured-pane-height: 404px;
     private property <length> natural-height: root.active
         ? (MathInputState.open ? root.structured-pane-height : root.composer-height)
-        : max(64px, root.preview.formula-height * 1px + 24px);
+        : max(root.compact ? 48px : 56px, root.preview.formula-height * 1px + 24px);
     private property <length> eased-height: root.natural-height;
     animate eased-height {
         duration: root.resize-with-motion ? 170ms : 0ms;
@@ -364,7 +374,7 @@ export component ContentField inherits Rectangle {
     vertical-stretch: 0;
     border-radius: 7px;
     border-width: 1px;
-    border-color: root.active ? Theme.focus : Theme.border;
+    border-color: root.invalid ? Theme.wrong-ink : root.active || field-focus.has-focus ? Theme.focus : Theme.border;
     background: Theme.soft;
     height: {
         let eased = root.eased-height;
@@ -372,14 +382,17 @@ export component ContentField inherits Rectangle {
     }
     clip: true;
     accessible-role: button;
-    accessible-label: @tr("编辑内容：") + root.preview.label;
+    accessible-label: @tr("编辑内容：") + root.label + " " + root.preview.label;
     accessible-action-default => { if !root.active { root.activated(false); } }
     field-focus := FocusScope {
+        enabled: !root.active;
+        focus-gained => { MathInputState.reveal(root.absolute-position.y / 1px, root.height / 1px); }
         key-pressed(event) => { if event.text == Key.Return || event.text == Key.Space { root.activated(false); return accept; } return reject; }
     }
     if !root.active : Rectangle {
         FormulaLabel {
-            x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px;
+            x: 12px; y: root.compact ? 4px : 8px;
+            width: parent.width - 24px; height: parent.height - 2 * self.y;
             fallback: root.preview.label;
             formula: root.preview.formula;
             formula-width: root.preview.formula-width;
@@ -392,10 +405,12 @@ export component ContentField inherits Rectangle {
     }
     if root.active && MathInputState.open : StructuredMathPane {
         x: 12px; y: 12px; width: parent.width - 24px;
+        restore-request: root.focus-request;
         changed height => { root.structured-pane-height = self.height + 24px; }
         init => { root.structured-pane-height = self.height + 24px; }
     }
     if root.active && !MathInputState.open : MathComposer {
+        compact: root.compact;
         focus-request: root.focus-request;
         animate-opening: root.resize-with-motion;
         functions: root.functions;
@@ -431,11 +446,16 @@ export component ContentField inherits Rectangle {
 
 export component ContentForm inherits VerticalLayout {
     in property <[MathTool]> functions;
+    in property <length> viewport-height;
+    in property <int> invalid-field: -1;
+    in property <string> field-error;
+    in property <string> pick-error;
     in property <[MathTool]> symbols;
     in property <[AnswerOption]> fields;
     in property <int> answer-mode;
     in property <int> correct-choice;
     in property <int> truth-choice: -1;
+    in property <int> pick-focus-request;
     callback choice-changed(int);
     callback truth-changed(bool);
     in property <int> active-field: -1;
@@ -467,15 +487,32 @@ export component ContentForm inherits VerticalLayout {
     callback undo(bool);
     callback resize-grid(int, int);
     callback canvas-layout(float, float, float);
-    private property <[int]> visible-fields: root.answer-mode == 2 ? [4] : root.answer-mode == 1 ? [0,1,2,3] : [0,1];
-    private property <[string]> labels: root.answer-mode == 1 ? [@tr("题目"), @tr("选项 A"), @tr("选项 B"), @tr("选项 C"), @tr("题目")] : [@tr("题目"), @tr("答案"), "", "", @tr("题目")];
+    // The input page points at the chosen slot. The three options never move.
+    private property <[int]> visible-fields: root.answer-mode == 2 ? [4] : root.answer-mode == 1 ? [0,1,2,3] : [0,1 + clamp(root.correct-choice, 0, 2)];
+    private property <[string]> labels: root.answer-mode == 1 ? [@tr("题目"), @tr("选项 A"), @tr("选项 B"), @tr("选项 C"), @tr("判断陈述")] : [@tr("题目"), @tr("答案"), @tr("答案"), @tr("答案"), @tr("判断陈述")];
     private property <bool> pointer-resize;
     private property <bool> motion-enabled: Theme.spatial-motion;
     private property <bool> resize-with-motion: root.motion-enabled && root.pointer-resize && !MathInputState.open;
     changed motion-enabled => { if !root.motion-enabled { root.pointer-resize = false; } }
-    spacing: 14px;
+    spacing: root.answer-mode == 1 ? 8px : 14px;
     for field in root.visible-fields : VerticalLayout {
-        spacing: 7px;
+        spacing: root.answer-mode == 1 ? 5px : 7px;
+        private property <bool> invalid: root.invalid-field == field && root.field-error != "";
+        // Watch layout coordinates, never the scroll offset. Opening a field
+        // or a taller formula reveals the input. Manual scrolling stays free.
+        private property <bool> editing: root.active-field == field;
+        private property <length> bottom: root.y + self.y + self.height;
+        private property <int> restore-focus: root.focus-request;
+        function reveal-input() {
+            if !self.editing || MathInputState.open || root.viewport-height <= 8px { return; }
+            let span = min(self.height, root.viewport-height - 8px);
+            // The text input and validation message sit below the tools.
+            let top = self.absolute-position.y + self.height - span;
+            MathInputState.reveal(top / 1px, span / 1px);
+        }
+        changed bottom => { self.reveal-input(); }
+        changed editing => { self.reveal-input(); }
+        changed restore-focus => { self.reveal-input(); }
         HorizontalLayout {
             private property <length> natural-height: root.answer-mode == 1 && field > 0 ? 36px : root.active-field == field ? 28px : 16px;
             private property <length> eased-height: self.natural-height;
@@ -488,8 +525,16 @@ export component ContentForm inherits VerticalLayout {
                 easing: cubic-bezier(0.215, 0.61, 0.355, 1);
             }
             spacing: 4px;
-            Text { text: root.labels[field]; color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
-            if root.answer-mode == 1 && field > 0 : AnswerPick { selected: root.correct-choice == field - 1; label: root.labels[field] + @tr(" · 设为正确答案"); activated => { root.choice-changed(field - 1); } }
+            Text {
+                private property <bool> correct: root.answer-mode == 1 && field > 0 && root.correct-choice == field - 1;
+                text: self.correct ? root.labels[field] + " · " + @tr("正确答案") : root.labels[field];
+                color: self.correct ? Theme.primary : Theme.muted;
+                font-size: 12px; vertical-alignment: center; horizontal-stretch: 1;
+            }
+            if root.answer-mode == 1 && field == 1 && root.pick-error != "" : Text {
+                text: root.pick-error; color: Theme.wrong-ink; font-size: 12px; vertical-alignment: center;
+                accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+            }
             if root.active-field == field : HorizontalLayout {
                 width: 134px;
                 height: parent.height;
@@ -511,9 +556,21 @@ export component ContentForm inherits VerticalLayout {
                     }
                 }
             }
+            if root.answer-mode == 1 && field > 0 : AnswerPick {
+                private property <int> restore-focus: root.pick-focus-request;
+                changed restore-focus => {
+                    if field == 1 { self.focus(); MathInputState.reveal(self.absolute-position.y / 1px, self.height / 1px); }
+                }
+                selected: root.correct-choice == field - 1;
+                label: root.labels[field] + (self.selected ? " · " + @tr("正确答案") : @tr(" · 设为正确答案"));
+                activated => { root.choice-changed(field - 1); }
+            }
         }
         ContentField {
             functions: root.functions;
+            compact: root.answer-mode == 1;
+            invalid: parent.invalid;
+            label: root.labels[field];
             symbols: root.symbols;
             preview: root.fields[field];
             active: root.active-field == field;
@@ -547,12 +604,27 @@ export component ContentForm inherits VerticalLayout {
             resize-grid(rows, columns) => { root.pointer-resize = false; root.resize-grid(rows, columns); }
             canvas-layout(x,y,scale) => { root.canvas-layout(x,y,scale); }
         }
+        if self.invalid : Text {
+            text: root.field-error;
+            color: Theme.wrong-ink; font-size: 12px; wrap: word-wrap;
+            accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+        }
     }
     if root.answer-mode == 2 : HorizontalLayout {
         height: 42px; spacing: 8px;
         Text { text: @tr("答案"); color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-        AnswerPick { symbol-only: true; glyph: @image-url("../assets/check_mark.svg"); selected: root.truth-choice == 0; label: @tr("正确"); width: 48px; height: 42px; activated => { root.truth-changed(true); } }
+        AnswerPick {
+            private property <int> restore-focus: root.pick-focus-request;
+            changed restore-focus => { self.focus(); MathInputState.reveal(self.absolute-position.y / 1px, self.height / 1px); }
+            symbol-only: true; glyph: @image-url("../assets/check_mark.svg"); selected: root.truth-choice == 0;
+            label: @tr("正确"); width: 48px; height: 42px;
+            activated => { root.truth-changed(true); }
+        }
         AnswerPick { symbol-only: true; glyph: @image-url("../assets/cross_mark.svg"); selected: root.truth-choice == 1; label: @tr("不正确"); width: 48px; height: 42px; activated => { root.truth-changed(false); } }
+        if root.pick-error != "" : Text {
+            text: root.pick-error; color: Theme.wrong-ink; font-size: 12px; vertical-alignment: center;
+            accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+        }
         Rectangle { horizontal-stretch: 1; background: transparent; }
     }
 }

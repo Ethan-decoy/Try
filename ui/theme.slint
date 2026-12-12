@@ -23,7 +23,8 @@ export global Theme {
     out property <color> switch-off: self.dark ? #525863 : #777d87;
     out property <color> switch-on: self.dark ? #506e97 : self.primary;
     out property <color> ink: self.dark ? #ededf0 : #24262b;
-    out property <color> muted: self.dark ? #b0b2ba : #6b6e77;
+    // Small secondary text also sits on the tinted selection in the sidebar.
+    out property <color> muted: self.dark ? #b0b2ba : #62656e;
     out property <color> disabled: self.dark ? #727680 : #a3a6ad;
     out property <color> primary: self.dark ? #b7ccec : #3467ac;
     out property <color> primary-hover: self.dark ? #c7d9f3 : #2d5a98;

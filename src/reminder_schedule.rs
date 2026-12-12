@@ -115,33 +115,31 @@ impl QuietHours {
             }
     }
 
-    /// A missed reminder waits a full interval after quiet hours. If that
-    /// interval is longer than the daily active window, wait until the next
-    /// allowed time without restarting the interval forever.
+    /// Normally wait a full interval after quiet hours. When that would
+    /// exhaust the active window, use the earliest allowed time that still
+    /// respects the interval since the last dismissal or manual resume.
     pub fn next_reminder<Tz: TimeZone>(
         &self,
         now: DateTime<Tz>,
         interval_minutes: u32,
     ) -> DateTime<Tz> {
         let interval = Duration::minutes(i64::from(interval_minutes));
-        if !self.enabled {
-            return now + interval;
-        }
-        let was_quiet = self.contains(&now);
-        let base = if was_quiet { self.end_after(&now) } else { now };
-        let due = base + interval;
-        if !self.contains(&due) {
-            return due;
-        }
-        let end = self.end_after(&due);
-        if was_quiet {
-            return end;
-        }
-        let delayed = end + interval;
-        if self.contains(&delayed) {
-            self.end_after(&delayed)
+        let earliest = now.clone() + interval;
+        let opening = if self.contains(&now) {
+            self.end_after(&now)
+        } else if self.contains(&earliest) {
+            self.end_after(&earliest)
         } else {
-            delayed
+            return earliest;
+        };
+        let delayed = opening + interval;
+        if !self.contains(&delayed) {
+            return delayed;
+        }
+        if self.contains(&earliest) {
+            self.end_after(&earliest)
+        } else {
+            earliest
         }
     }
 
@@ -160,7 +158,9 @@ impl QuietHours {
         // A DST jump can remove the configured minute. Pick the first valid
         // local minute afterwards; during a repeated hour use its later end.
         for _ in 0..=1440 {
-            if let Some(end) = time.timezone().from_local_datetime(&end).latest() {
+            if let Some(end) = time.timezone().from_local_datetime(&end).latest()
+                && !self.contains(&end)
+            {
                 return end;
             }
             end += Duration::minutes(1);
@@ -173,7 +173,7 @@ pub fn format_time(minute: u16) -> String {
     format!("{:02}:{:02}", minute / 60, minute % 60)
 }
 
-fn parse_time(text: &str) -> AppResult<u16> {
+pub fn parse_time(text: &str) -> AppResult<u16> {
     let bytes = text.as_bytes();
     if bytes.len() != 5
         || bytes[2] != b':'
@@ -283,6 +283,26 @@ mod tests {
         }
         let day = QuietHours::from_text(true, "09:00", "18:00").unwrap();
         assert_eq!(day.next_reminder(at(10, 8, 45), 30), at(10, 18, 30));
+    }
+
+    #[test]
+    fn a_short_active_window_is_used_every_day_without_shortening_the_interval() {
+        let quiet = QuietHours::from_text(true, "08:15", "08:00").unwrap();
+        for now in [at(10, 8, 0), at(10, 8, 5), at(10, 15, 0), at(10, 21, 20)] {
+            for interval in [15, 30] {
+                let next = quiet.next_reminder(now, interval);
+                assert_eq!(next, at(11, 8, 0));
+                assert_eq!(
+                    quiet.next_reminder(next + Duration::seconds(5), interval),
+                    at(12, 8, 0)
+                );
+            }
+        }
+        assert_eq!(quiet.next_reminder(at(10, 15, 0), 14), at(11, 8, 14));
+        assert_eq!(quiet.next_reminder(at(10, 7, 50), 15), at(10, 8, 5));
+        assert_eq!(quiet.next_reminder(at(10, 7, 59), 30), at(11, 8, 0));
+        let midnight = QuietHours::from_text(true, "00:10", "23:55").unwrap();
+        assert_eq!(midnight.next_reminder(at(10, 0, 5), 30), at(10, 23, 55));
     }
 
     #[test]

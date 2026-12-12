@@ -1,9 +1,9 @@
 //! Owned, bounded static question images. The library stores identifiers only.
 use crate::{knowledge::AppResult, tr};
-use image::{ImageFormat, ImageReader, imageops::FilterType};
+use image::{ImageDecoder, ImageFormat, ImageReader, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::Cursor,
     path::{Path, PathBuf},
@@ -42,10 +42,11 @@ fn reader(bytes: &[u8], pixels: u64) -> AppResult<ImageReader<Cursor<&[u8]>>> {
     Ok(reader)
 }
 
-fn dimensions(bytes: &[u8], max_pixels: u64) -> AppResult<(u32, u32)> {
-    let size = reader(bytes, max_pixels)?
-        .into_dimensions()
+fn checked_decoder(bytes: &[u8], max_pixels: u64) -> AppResult<impl ImageDecoder + '_> {
+    let decoder = reader(bytes, max_pixels)?
+        .into_decoder()
         .map_err(|_| tr!("图片尺寸无法读取。"))?;
+    let size = decoder.dimensions();
     if size.0 == 0
         || size.1 == 0
         || size.0 > 8192
@@ -54,7 +55,11 @@ fn dimensions(bytes: &[u8], max_pixels: u64) -> AppResult<(u32, u32)> {
     {
         return Err(tr!("图片像素过大，请先裁剪或缩小。").into());
     }
-    Ok(size)
+    Ok(decoder)
+}
+
+fn dimensions(bytes: &[u8], max_pixels: u64) -> AppResult<(u32, u32)> {
+    Ok(checked_decoder(bytes, max_pixels)?.dimensions())
 }
 
 pub fn normalize_file(path: &Path) -> AppResult<NormalizedImage> {
@@ -65,10 +70,16 @@ pub fn normalize(bytes: &[u8]) -> AppResult<NormalizedImage> {
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
         return Err(tr!("图片文件超过 8 MiB，请先缩小。").into());
     }
-    let (width, height) = dimensions(bytes, 12_000_000)?;
-    let image = reader(bytes, 12_000_000)?
+    let orientation = checked_decoder(bytes, 12_000_000)?
+        .orientation()
+        .map_err(|_| tr!("图片解码失败，请换一张图片。"))?;
+    let mut image = reader(bytes, 12_000_000)?
         .decode()
         .map_err(|_| tr!("图片解码失败，请换一张图片。"))?;
+    // Bake the display orientation into the pixels before applying the
+    // asymmetric width and height limits. The stored PNG needs no EXIF.
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
     let scale = 1.0_f64
         .min(1200.0 / f64::from(width))
         .min(900.0 / f64::from(height))
@@ -104,6 +115,37 @@ pub struct LoadedImage {
 
 pub struct MediaStore {
     directory: PathBuf,
+}
+
+impl crate::practice::ImageSource<LoadedImage> for MediaStore {
+    fn load(&mut self, id: &str) -> AppResult<LoadedImage> {
+        MediaStore::load(self, id)
+    }
+
+    fn available_ids(&self) -> Option<HashSet<String>> {
+        // A partial directory listing must never exclude a valid card.
+        match fs::symlink_metadata(&self.directory) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+            Ok(info) if info.is_dir() && !info.is_symlink() => {}
+            _ => return None,
+        }
+        let mut ids = HashSet::new();
+        for (index, entry) in fs::read_dir(&self.directory).ok()?.enumerate() {
+            if index >= crate::knowledge::MAX_LIBRARY_CARDS {
+                return None;
+            }
+            let name = entry.ok()?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // Keep possible case aliases. The actual read remains authoritative.
+            let name = name.to_ascii_lowercase();
+            if let Some(id) = name.strip_suffix(".png")
+                && valid_id(id)
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+        Some(ids)
+    }
 }
 
 impl MediaStore {
@@ -258,6 +300,45 @@ mod tests {
             [14, 100, 200, 80]
         );
     }
+    #[test]
+    fn jpeg_orientation_is_applied_once_before_resizing() {
+        use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+
+        fn portrait(w: u32, h: u32, orientation: u8) -> Vec<u8> {
+            let image = RgbImage::from_fn(w, h, |x, _| {
+                if x < w / 2 {
+                    Rgb([255; 3])
+                } else {
+                    Rgb([0; 3])
+                }
+            });
+            // Little-endian TIFF header and one SHORT tag, Orientation (0x0112).
+            let mut exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+            let mut jpeg = Vec::new();
+            let mut encoder = JpegEncoder::new(&mut jpeg);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder.encode_image(&image).unwrap();
+            jpeg
+        }
+
+        for (w, h, expected) in [(80, 40, (40, 80)), (1600, 320, (180, 900))] {
+            let normalized = normalize(&portrait(w, h, 6)).unwrap();
+            let image = image::load_from_memory(&normalized.png)
+                .unwrap()
+                .into_rgb8();
+            assert_eq!(image.dimensions(), expected);
+            assert!(image.get_pixel(5, 5)[0] > 245);
+            assert!(image.get_pixel(5, image.height() - 6)[0] < 10);
+            assert_eq!(normalize(&normalized.png).unwrap().id, normalized.id);
+        }
+        let mirrored = normalize(&portrait(80, 40, 2)).unwrap();
+        let image = image::load_from_memory(&mirrored.png).unwrap().into_rgb8();
+        assert_eq!(image.dimensions(), (80, 40));
+        assert!(image.get_pixel(5, 5)[0] < 10);
+        assert!(image.get_pixel(74, 5)[0] > 245);
+    }
+
     #[test]
     fn owned_images_survive_source_removal_and_collect_only_unreferenced_files() {
         let temp = tempfile::tempdir().unwrap();

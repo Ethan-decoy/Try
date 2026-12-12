@@ -53,6 +53,21 @@ slint::slint! {
     }
 }
 
+fn change_profile(app: &App, edit: impl FnOnce(&mut Library)) {
+    let change = app
+        .library
+        .commit(|library| {
+            edit(library);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        change.history_warning.is_none(),
+        "{:?}",
+        change.history_warning
+    );
+}
+
 fn open_regression_profile(path: &std::path::Path) -> Store {
     let store = Store::open(path.to_owned()).unwrap();
     let mut library = r#try::test_fixtures::regression_library();
@@ -214,24 +229,10 @@ fn key(window: &slint::Window, text: slint::SharedString) {
 }
 
 fn click_option(window: &PracticeWindow, index: usize) {
-    let count = window.get_options().row_count() as f32;
-    let width = window.get_answer_footer_width();
-    let height = window.get_answer_row_height();
-    let left = window.get_answer_footer_left();
-    let top = window.get_answer_footer_top() - height;
-    let position = if window.get_stacked_options() {
-        let tile = (height - 6.0 * (count - 1.0)) / count;
-        slint::LogicalPosition::new(
-            left + width / 2.0,
-            top + (tile + 6.0) * index as f32 + tile / 2.0,
-        )
-    } else {
-        let tile = (width - 8.0 * (count - 1.0)) / count;
-        slint::LogicalPosition::new(
-            left + (tile + 8.0) * index as f32 + tile / 2.0,
-            top + height / 2.0,
-        )
-    };
+    let position = slint::LogicalPosition::new(
+        window.invoke_option_center_x(index as i32),
+        window.invoke_option_center_y(index as i32),
+    );
     window
         .window()
         .dispatch_event(WindowEvent::PointerMoved { position });

@@ -21,6 +21,8 @@ export component PackList inherits ScrollView {
     out property <length> row-stride: 58px;
     out property <length> toggle-center-x: self.absolute-position.x + self.visible-width - 22px;
     private property <int> keyboard-row: -1;
+    private property <int> focused-row: -1;
+    private property <length> previous-height;
     callback select(int);
     callback toggle-participation(string, bool);
 
@@ -30,11 +32,32 @@ export component PackList inherits ScrollView {
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
 
+    // Import and creation can select a row outside the visible sidebar.
+    // Reveal the row without moving focus into the sidebar.
+    public function reveal(index: int) {
+        if index < 0 || index >= root.packs.length || root.visible-height < root.row-height { return; }
+        let top = index * root.row-stride;
+        root.content-y = clamp(root.content-y, -top, root.visible-height - top - root.row-height);
+    }
+    changed selected-index => { root.reveal(root.selected-index); }
+    // Selection can change before the layout includes an appended row.
+    // ScrollView clamps to the old height until the new extent is known.
+    changed content-height => { root.reveal(root.selected-index); }
+    // On resize, keep the current keyboard target (or visible selection)
+    // in view, without jumping back after a manual scroll to another pack.
+    changed visible-height => {
+        let row = root.focused-row >= 0 ? root.focused-row : root.selected-index;
+        let top = root.content-y + row * root.row-stride;
+        if root.visible-height < root.previous-height && top >= 0px && top < root.previous-height {
+            root.reveal(row);
+        }
+        root.previous-height = root.visible-height;
+    }
+
     function browse(index: int) {
         let target = clamp(index, 0, root.packs.length - 1);
-        let top = target * root.row-stride;
         root.keyboard-row = target;
-        root.content-y = clamp(root.content-y, -top, root.visible-height - top - root.row-height);
+        root.reveal(target);
         if root.selected-index != target { root.select(target); }
     }
 
@@ -42,8 +65,19 @@ export component PackList inherits ScrollView {
         spacing: root.row-stride - root.row-height;
         for pack[index] in root.packs : Rectangle {
             height: root.row-height; border-radius: 6px;
+            private property <bool> keyboard-focus: pack-focus.show-focus || participation.has-focus;
+            changed keyboard-focus => {
+                if self.keyboard-focus {
+                    root.focused-row = index;
+                    root.reveal(index);
+                } else if root.focused-row == index { root.focused-row = -1; }
+            }
             background: pack-view.selected ? Theme.selected : pack-touch.has-hover ? Theme.hover : Theme.sidebar;
             animate background { duration: Theme.tint-duration; easing: ease-out; }
+            if pack-view.selected : Rectangle {
+                x: 0px; y: (parent.height - self.height) / 2;
+                width: 3px; height: 24px; border-radius: 1.5px; background: Theme.focus;
+            }
             pack-view := Rectangle {
                 private property <bool> selected: root.selected-index == index;
                 private property <bool> keyboard-target: root.keyboard-row == index;
@@ -100,7 +134,7 @@ export component PackList inherits ScrollView {
                 }
                 Tooltip { text: root.show-tags && pack.tag != "" ? @markdown("\{pack.tag} · \{pack.name}") : @markdown("\{pack.name}"); }
             }
-            ParticipationSwitch {
+            participation := ParticipationSwitch {
                 x: parent.width - 40px; y: (parent.height - self.height) / 2;
                 width: 36px; height: 36px; borderless: true;
                 checked: pack.participating;

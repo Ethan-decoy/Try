@@ -11,6 +11,12 @@ pub use keypad::{catalog, categories, common_keys};
 pub struct Session {
     controller: MathInputController,
     initial_latex: String,
+    validation_error: Option<String>,
+}
+
+pub enum FieldEdit {
+    Unchanged,
+    Replace(String),
 }
 
 pub enum Seed {
@@ -28,46 +34,63 @@ impl Session {
         access: impl slint_math_input::gui::ClipboardAccess + 'static,
     ) -> AppResult<Self> {
         let mut controller = MathInputController::with_clipboard(clipboard::normalize(access));
+        if let Seed::Latex(source) = &seed
+            && !source.trim().is_empty()
+        {
+            // import_latex is itself undoable. Load its draft into a fresh
+            // editor once so Undo cannot cross the opening snapshot.
+            let mut initial = slint_math_input::Editor::new();
+            controller.editor = initial
+                .import_latex(source)
+                .and_then(|_| initial.draft())
+                .and_then(|draft| slint_math_input::Editor::from_draft(&draft))
+                .map_err(|error| error.to_string())?;
+        }
         controller.editor.font_size = 22.0;
         controller.editor.structured_typing = true;
-        match seed {
-            Seed::Latex(latex) if !latex.trim().is_empty() => controller
-                .editor
-                .import_latex(&latex)
-                .map_err(|e| e.to_string())?,
-            Seed::Typing(text) if !text.is_empty() => {
-                if let Some(latex) = clipboard::expression_latex(&text) {
-                    controller.error = controller.editor.paste_latex(&latex).err();
-                } else {
-                    // Reproduce the native prefix as typing so the command's
-                    // literal form and earlier characters remain undoable.
-                    for ch in text.chars() {
-                        controller.insert(&ch.to_string());
-                    }
-                }
-                if let Some(error) = &controller.error {
-                    return Err(error.to_string());
+        if let Seed::Typing(text) = seed
+            && !text.is_empty()
+        {
+            if let Some(latex) = clipboard::expression_latex(&text) {
+                controller.error = controller.editor.paste_latex(&latex).err();
+            } else {
+                // Reproduce the native prefix as typing so the command's
+                // literal form and earlier characters remain undoable.
+                for ch in text.chars() {
+                    controller.insert(&ch.to_string());
                 }
             }
-            _ => {}
+            if let Some(error) = &controller.error {
+                return Err(error.to_string());
+            }
         }
         let initial_latex = controller.editor.latex_preview();
         Ok(Self {
             controller,
             initial_latex,
+            validation_error: None,
         })
     }
+    fn edit<T>(&mut self, apply: impl FnOnce(&mut MathInputController) -> T) -> T {
+        // A repaint or a caret move is not an edit to the submitted draft.
+        let rejected = self.validation_error.as_ref().map(|_| self.latex_source());
+        let result = apply(&mut self.controller);
+        if rejected.is_some_and(|source| source != self.latex_source()) {
+            self.validation_error = None;
+        }
+        result
+    }
     pub fn insert(&mut self, text: &str) {
-        insert_text(&mut self.controller, text);
+        self.edit(|controller| insert_text(controller, text));
     }
     pub fn key(&mut self, text: &str, control: bool, shift: bool, alt: bool) -> bool {
-        self.controller.key(text, control, shift, alt)
+        self.edit(|controller| controller.key(text, control, shift, alt))
     }
     pub fn pointer(&mut self, x: f32, y: f32, extend: bool) {
         self.controller.pointer(x, y, extend);
     }
     pub fn keypad(&mut self, token: &str, extend: bool) {
-        self.controller.keypad(token, extend);
+        self.edit(|controller| controller.keypad(token, extend));
     }
     pub fn complete(&self) -> AppResult<String> {
         complete(&self.controller)
@@ -81,11 +104,21 @@ impl Session {
     pub fn has_changes(&self) -> bool {
         self.latex_source() != self.initial_latex
     }
+    pub fn finish_edit(&self) -> AppResult<FieldEdit> {
+        if !self.has_changes() {
+            return Ok(FieldEdit::Unchanged);
+        }
+        self.complete().map(FieldEdit::Replace)
+    }
+    pub fn set_validation_error(&mut self, error: String) {
+        self.validation_error = Some(error);
+    }
     pub fn error(&self) -> String {
         self.controller
             .error
             .as_ref()
             .map(ToString::to_string)
+            .or_else(|| self.validation_error.clone())
             .unwrap_or_default()
     }
     pub fn view(&self, density: f32, dark: bool) -> AppResult<MathInputView> {
@@ -302,26 +335,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn practice_pointer_preserves_formula_boundaries() {
+    fn refresh(window: &crate::PracticeWindow, session: &Session) {
+        use slint::ComponentHandle;
+
+        window.global::<crate::MathInputState>().set_formula(
+            session
+                .view(window.get_pixel_scale(), window.get_dark_theme())
+                .unwrap(),
+        );
+    }
+
+    fn practice_input(seed: Seed) -> (crate::PracticeWindow, Rc<RefCell<Session>>) {
         use crate::{MathInputState, PracticeWindow};
-        use slint::platform::{Key, WindowEvent};
-        use slint::{ComponentHandle, PhysicalSize};
-        use test_support::{click, key, paint, software_window};
+        use slint::ComponentHandle;
 
-        fn refresh(window: &PracticeWindow, session: &Session) {
-            window.global::<MathInputState>().set_formula(
-                session
-                    .view(window.get_pixel_scale(), window.get_dark_theme())
-                    .unwrap(),
-            );
-        }
-
-        let adapter = software_window();
         let window = PracticeWindow::new().unwrap();
         let session = Rc::new(RefCell::new(
-            Session::with_clipboard(Seed::Typing(String::new()), TestClipboard(Rc::default()))
-                .unwrap(),
+            Session::with_clipboard(seed, TestClipboard(Rc::default())).unwrap(),
         ));
         let ui = window.global::<MathInputState>();
         {
@@ -365,6 +395,161 @@ mod tests {
         ui.set_open(true);
         window.set_prompt("Formula".into());
         window.show().unwrap();
+        refresh(&window, &session.borrow());
+        window.invoke_focus_answer();
+        (window, session)
+    }
+
+    #[test]
+    fn dragging_one_digit_keeps_the_scrolled_formula_under_the_pointer() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
+        use test_support::{key, paint, software_window};
+
+        let adapter = software_window();
+        let (window, session) = practice_input(Seed::Latex("1".repeat(60)));
+        for density in [1.0, 1.5, 2.0] {
+            window
+                .window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: density,
+                });
+            adapter.set_size(PhysicalSize::new(
+                (320.0 * density) as u32,
+                (560.0 * density) as u32,
+            ));
+            key(&window, &adapter, Key::End);
+            let left = window.get_input_canvas_left();
+            let point = |offset| {
+                let state = session.borrow();
+                let editor = &state.controller.editor;
+                let mut cursor = editor.cursor();
+                cursor.offset = offset;
+                let rect = editor.layout().caret(cursor).unwrap().rect;
+                LogicalPosition::new(
+                    left + rect.x,
+                    window.get_input_canvas_top() + rect.y + rect.height * 0.5,
+                )
+            };
+            // Compute both positions before the press, just like a physical drag.
+            let (start, end) = (point(52), point(53));
+            let button = PointerEventButton::Left;
+            window.window().dispatch_event(WindowEvent::PointerPressed {
+                position: start,
+                button,
+            });
+            paint(&adapter);
+            assert_eq!(session.borrow().controller.editor.cursor().offset, 52);
+            assert_eq!(window.get_input_canvas_left(), left);
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position: end });
+            paint(&adapter);
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased {
+                    position: end,
+                    button,
+                });
+            paint(&adapter);
+            assert_eq!(session.borrow().controller.editor.cursor().offset, 53);
+            assert_eq!(session.borrow().controller.editor.copy_latex(), "1");
+            key(&window, &adapter, Key::Home);
+            assert!(window.get_input_canvas_left() > left);
+        }
+        window.hide().unwrap();
+    }
+
+    #[test]
+    fn shortcut_modifiers_and_held_keys_preserve_the_cut_fragment() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::{ComponentHandle, PhysicalSize, SharedString};
+        use test_support::{key, paint, software_window};
+
+        let adapter = software_window();
+        let (window, session) = practice_input(Seed::Latex("123".into()));
+        adapter.set_size(PhysicalSize::new(320, 560));
+        key(&window, &adapter, Key::End);
+        let dispatch = |event| window.window().dispatch_event(event);
+        let shortcut = |modifiers: &[Key], text: SharedString, repeat: bool| {
+            for &key in modifiers {
+                dispatch(WindowEvent::KeyPressed { text: key.into() });
+            }
+            dispatch(WindowEvent::KeyPressed { text: text.clone() });
+            if repeat {
+                dispatch(WindowEvent::KeyPressRepeated { text: text.clone() });
+            }
+            dispatch(WindowEvent::KeyReleased { text });
+            for &key in modifiers.iter().rev() {
+                dispatch(WindowEvent::KeyReleased { text: key.into() });
+            }
+            paint(&adapter);
+        };
+        shortcut(&[Key::Shift], Key::LeftArrow.into(), true);
+        assert_eq!(session.borrow().controller.editor.copy_latex(), "23");
+        shortcut(&[Key::Meta], "x".into(), false);
+        shortcut(&[Key::Control, Key::Alt], "v".into(), false);
+        assert_eq!(session.borrow().controller.editor.copy_latex(), "23");
+        shortcut(&[Key::Control], "x".into(), true);
+        assert_eq!(session.borrow().latex_source(), "1");
+        shortcut(&[Key::Control], "v".into(), false);
+        assert_eq!(session.borrow().latex_source(), "123");
+        window.hide().unwrap();
+    }
+
+    #[test]
+    fn holding_return_cannot_resubmit_or_close_a_wrong_answer() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::{ComponentHandle, PhysicalSize};
+        use std::cell::Cell;
+        use test_support::{key, paint, software_window};
+
+        let adapter = software_window();
+        let (window, _) = practice_input(Seed::Latex("1".into()));
+        adapter.set_size(PhysicalSize::new(320, 560));
+        paint(&adapter);
+        let submissions = Rc::new(Cell::new(0));
+        let dismissed = Rc::new(Cell::new(false));
+        let count = submissions.clone();
+        window.on_submit_answer(move |_| count.set(count.get() + 1));
+        let closed = dismissed.clone();
+        window.on_dismiss(move || closed.set(true));
+        let dispatch = |event| {
+            window.window().dispatch_event(event);
+            paint(&adapter);
+        };
+        dispatch(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        dispatch(WindowEvent::KeyPressRepeated {
+            text: Key::Return.into(),
+        });
+        assert_eq!(submissions.get(), 1);
+        window.global::<crate::MathInputState>().set_open(false);
+        window.set_feedback(2);
+        window.invoke_focus_answer();
+        dispatch(WindowEvent::KeyPressRepeated {
+            text: Key::Return.into(),
+        });
+        dispatch(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        assert!(!dismissed.get());
+        key(&window, &adapter, Key::Return);
+        assert!(dismissed.get());
+        window.hide().unwrap();
+    }
+
+    #[test]
+    fn practice_pointer_preserves_formula_boundaries() {
+        use crate::MathInputState;
+        use slint::platform::{Key, WindowEvent};
+        use slint::{ComponentHandle, PhysicalSize};
+        use test_support::{click, key, paint, software_window};
+
+        let adapter = software_window();
+        let (window, session) = practice_input(Seed::Typing(String::new()));
+        let ui = window.global::<MathInputState>();
         let type_text = |text: &str| {
             for ch in text.chars() {
                 let text: slint::SharedString = ch.to_string().into();

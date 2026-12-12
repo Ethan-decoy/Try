@@ -32,8 +32,7 @@ pub fn automatic_content(input: &str) -> Result<Node, String> {
         run.clear();
     };
     for c in input.chars() {
-        let next =
-            c.is_ascii() || vocabulary::math_char(c) || "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ₀₁₂₃₄₅₆₇₈₉₊₋".contains(c);
+        let next = c.is_ascii() || vocabulary::math_char(c) || vocabulary::script(c).is_some();
         if ascii.is_some_and(|old| old != next) {
             flush(&mut run, &mut nodes);
         }
@@ -92,7 +91,7 @@ pub(crate) fn looks_mathematical(s: &str) -> bool {
         || s.contains("[[")
         || s.contains("'(")
         || s.chars().any(vocabulary::math_char)
-        || vocabulary::normalize(s).contains(['^', '_'])
+        || s.chars().any(|c| vocabulary::script(c).is_some())
         || s.char_indices().any(|(index, c)| {
             c == '('
                 && s[..index]
@@ -167,14 +166,30 @@ pub fn expression(input: &str) -> Result<Node, String> {
     if input.chars().count() > MAX_INPUT {
         return Err(tr!("请输入普通表达式，例如 sin(pi/3)。").into());
     }
-    let normalized = vocabulary::normalize(input);
-    let input = normalized.as_str();
     let mut tokens = vec![];
+    tokenize(input, &mut tokens)?;
+    tokens.push(Token::End);
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        limit_condition: false,
+    };
+    let root = parser.expr(0)?;
+    if parser.peek() != &Token::End {
+        return Err(tr!("请检查括号或表达式。").into());
+    }
+    root.validate()?;
+    Ok(root)
+}
+
+fn tokenize(input: &str, tokens: &mut Vec<Token>) -> Result<(), String> {
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c.is_whitespace() {
             continue;
         }
+        let c = if c == '−' { '-' } else { c };
         if c == '"' {
             let mut value = String::new();
             let mut closed = false;
@@ -195,6 +210,20 @@ pub fn expression(input: &str) -> Result<Node, String> {
                 return Err(tr!("文字引号尚未闭合。").into());
             }
             tokens.push(Token::Quoted(value));
+        } else if let Some((marker, first)) = vocabulary::script(c) {
+            // One run is one slot, e.g. a₁₂⁻² is a_(12)^(-2). Quoted text
+            // was consumed verbatim above. The run itself contains only ASCII.
+            let mut run = first.to_string();
+            while let Some((kind, value)) = chars.peek().and_then(|&c| vocabulary::script(c)) {
+                if kind != marker {
+                    break;
+                }
+                run.push(value);
+                chars.next();
+            }
+            tokens.extend([Token::Sign(marker), Token::Sign('(')]);
+            tokenize(&run, tokens)?;
+            tokens.push(Token::Sign(')'));
         } else if c.is_ascii_alphanumeric()
             || c == '.'
             || vocabulary::math_char(c) && !"√°′".contains(c)
@@ -211,10 +240,11 @@ pub fn expression(input: &str) -> Result<Node, String> {
                     break;
                 }
             }
-            if matches!(
-                chars.clone().find(|c| !c.is_whitespace()),
-                Some('(' | '^' | '_')
-            ) && let Some((coefficient, function)) = vocabulary::prefixed_function(&word)
+            if chars
+                .clone()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| matches!(c, '(' | '^' | '_') || vocabulary::script(c).is_some())
+                && let Some((coefficient, function)) = vocabulary::prefixed_function(&word)
             {
                 tokens.push(Token::Word(coefficient.into()));
                 tokens.push(Token::Word(function.into()));
@@ -243,19 +273,7 @@ pub fn expression(input: &str) -> Result<Node, String> {
             return Err(tr!("这里是公式位置；普通文字可用“文字”按钮加入。").into());
         }
     }
-    tokens.push(Token::End);
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        depth: 0,
-        limit_condition: false,
-    };
-    let root = parser.expr(0)?;
-    if parser.peek() != &Token::End {
-        return Err(tr!("请检查括号或表达式。").into());
-    }
-    root.validate()?;
-    Ok(root)
+    Ok(())
 }
 
 struct Parser {
@@ -443,6 +461,7 @@ impl Parser {
                         ))
                     }
                     ("lim", 1) => Ok(Node::branch(Kind::Limit, args)),
+                    ("cases", n) if n > 12 => Err(tr!("矩阵最多为 6 × 6。").into()),
                     ("cases", n) if n >= 2 && n % 2 == 0 => Ok(Node::branch(
                         Kind::Grid {
                             style: "cases".into(),
@@ -515,7 +534,7 @@ impl Parser {
                     if columns == 0 {
                         columns = row.len();
                     }
-                    if row.len() != columns || columns > 6 || cells.len() >= 36 {
+                    if row.len() != columns || columns > 6 || cells.len() >= 6 * columns {
                         return Err(tr!("矩阵须每行同样列数，最多 6 × 6。").into());
                     }
                     cells.extend(row);

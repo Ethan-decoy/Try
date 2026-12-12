@@ -18,11 +18,12 @@ use r#try::card_editor::CardDraft;
 use r#try::formula;
 use r#try::i18n::{self, InterfaceLanguage};
 use r#try::knowledge::{
-    AnswerContent, AnswerMode, AppResult, Appearance, KnowledgePack, Library, Settings,
+    AnswerContent, AnswerMode, AppResult, Appearance, KnowledgePack, Library, Preferences, Settings,
 };
-use r#try::learning::{Learner, Origin as LearningOrigin, ReviewToken};
+use r#try::learning::{Origin as LearningOrigin, ReviewToken};
+use r#try::library_session::{Commit, Draw, LibrarySession};
 use r#try::math_editor::Field;
-use r#try::practice::{self, PreparedQuestion, Question, QuestionKey};
+use r#try::practice::{PreparedQuestion, Question, QuestionKey};
 use r#try::reminder_schedule::{PracticePause, QuietHours, format_time};
 use r#try::storage::Store;
 use r#try::text_history::History as InputHistory;
@@ -54,9 +55,7 @@ type UpdateFetch = fn() -> Result<CheckOutcome, CheckError>;
 
 pub struct App {
     store: Arc<Store>,
-    library: RefCell<Library>,
-    learner: RefCell<Learner>,
-    pending_learning_error: RefCell<Option<String>>,
+    library: LibrarySession,
     tray: TryTray,
     #[cfg(not(target_os = "windows"))]
     system_appearance: SystemAppearance,
@@ -80,29 +79,30 @@ pub struct App {
     pack_transfer: RefCell<pack_transfer::TransferState>,
     pack_transfer_timer: Timer,
     pending_delete: RefCell<Option<String>>,
-    pending_card_delete: RefCell<Option<QuestionKey>>,
+    pending_card_delete: RefCell<Option<editor::CardVersion>>,
+    pending_judgment: RefCell<Option<editor::JudgmentConfirmation>>,
+    quick_version: RefCell<Option<editor::CardVersion>>,
     pending_leave: Cell<Option<LeaveAction>>,
-    editor: RefCell<Option<EditorTarget>>,
-    editor_initial: RefCell<Option<editor::DraftState>>,
+    editor: RefCell<Option<editor::EditorSession>>,
     editor_preview_timer: Timer,
-    editor_image: RefCell<Option<String>>,
     image_task: RefCell<Option<ImageTask>>,
     image_revision: Cell<u64>,
     image_task_timer: Timer,
     image_preview: RefCell<Option<crate::ImagePreviewWindow>>,
+    preview_revision: Cell<u64>,
     structured_math: RefCell<Option<(MathTarget, crate::structured_math::Session)>>,
     row_render_timer: Timer,
     pending_rows: RefCell<std::collections::BTreeSet<i32>>,
-    math_fields: RefCell<Vec<Field>>,
     math_paths: RefCell<Vec<Vec<usize>>>,
     math_pending: Cell<bool>,
     selected_pack: Cell<usize>,
-    knowledge_only: Cell<bool>,
+    rendered_pack: Cell<Option<usize>>,
     previous_question: RefCell<Option<QuestionKey>>,
     reminder_timer: Timer,
     reminder_environment: Cell<fn(bool) -> bool>,
     pause_timer: Timer,
     card_close_timer: Timer,
+    review_save_timer: Timer,
     autostart: RefCell<AppResult<Autostart>>,
     autostart_enabled: Cell<bool>,
     autostart_error: RefCell<String>,
@@ -161,13 +161,40 @@ impl UpdateCheck {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PracticePhase {
+    Waiting,
+    Answering,
+    Display,
+    Feedback { correct: bool },
+}
+
+impl PracticePhase {
+    fn active(knowledge: bool) -> Self {
+        if knowledge {
+            Self::Display
+        } else {
+            Self::Answering
+        }
+    }
+}
+
+impl PracticeSession {
+    fn answered(&self) -> bool {
+        matches!(self.phase, PracticePhase::Feedback { .. })
+    }
+
+    fn awaiting_interaction(&self) -> bool {
+        self.phase == PracticePhase::Waiting
+    }
+}
+
 struct PracticeSession {
     diagnostic_id: u64,
     window: PracticeWindow,
     question: Question,
     prepared: PreparedQuestion,
-    answered: bool,
-    awaiting_interaction: bool,
+    phase: PracticePhase,
     input_guard: Option<ReminderInputGuard>,
     review_token: Option<ReviewToken>,
     answer_cues_seen: bool,
@@ -192,16 +219,6 @@ enum PracticeOrigin {
     Reminder,
 }
 
-enum EditorTarget {
-    NewPack {
-        id: String,
-    },
-    Card {
-        pack_id: String,
-        card_id: Option<String>,
-    },
-}
-
 #[derive(Clone, Copy)]
 enum LeaveAction {
     Background,
@@ -216,13 +233,21 @@ enum PackMetadata {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(
         store: Store,
         library: Library,
         floating: Rc<FloatingWindow>,
     ) -> AppResult<Rc<Self>> {
-        i18n::activate(library.settings.interface_language);
-        let knowledge_only = library.settings.knowledge_only;
+        Self::from_session(LibrarySession::new(Arc::new(store), library), floating)
+    }
+
+    pub fn from_session(
+        library: LibrarySession,
+        floating: Rc<FloatingWindow>,
+    ) -> AppResult<Rc<Self>> {
+        let store = library.store().clone();
+        i18n::activate(library.borrow().settings.interface_language);
         let icon = make_icon();
         let tray = TryTray::new().map_err(|error| error.to_string())?;
         #[cfg(not(target_os = "windows"))]
@@ -248,10 +273,8 @@ impl App {
             .map(|outcome| UpdateStatus::Finished(Ok(outcome)))
             .unwrap_or_default();
         let app = Rc::new(Self {
-            learner: RefCell::new(Learner::new(&store)),
-            pending_learning_error: RefCell::new(None),
-            store: Arc::new(store),
-            library: RefCell::new(library),
+            library,
+            store,
             tray,
             #[cfg(not(target_os = "windows"))]
             system_appearance,
@@ -276,28 +299,29 @@ impl App {
             pack_transfer_timer: Timer::default(),
             pending_delete: RefCell::new(None),
             pending_card_delete: RefCell::new(None),
+            pending_judgment: RefCell::new(None),
+            quick_version: RefCell::new(None),
             pending_leave: Cell::new(None),
             editor: RefCell::new(None),
-            editor_initial: RefCell::new(None),
             editor_preview_timer: Timer::default(),
-            editor_image: RefCell::new(None),
             image_task: RefCell::new(None),
             image_revision: Cell::new(0),
             image_task_timer: Timer::default(),
             image_preview: RefCell::new(None),
+            preview_revision: Cell::new(0),
             structured_math: RefCell::new(None),
             row_render_timer: Timer::default(),
             pending_rows: RefCell::default(),
-            math_fields: RefCell::new(vec![]),
             math_paths: RefCell::new(vec![]),
             math_pending: Cell::new(false),
             selected_pack: Cell::new(0),
-            knowledge_only: Cell::new(knowledge_only),
+            rendered_pack: Cell::new(None),
             previous_question: RefCell::new(None),
             reminder_timer: Timer::default(),
             reminder_environment: Cell::new(FloatingWindow::reminders_allowed),
             pause_timer: Timer::default(),
             card_close_timer: Timer::default(),
+            review_save_timer: Timer::default(),
             autostart: RefCell::new(autostart),
             autostart_enabled: Cell::new(false),
             autostart_error: RefCell::new(String::new()),
@@ -332,7 +356,7 @@ impl App {
         if practice {
             self.request_leave(LeaveAction::Practice);
         } else {
-            self.report(self.show_main(), "");
+            self.report_error(self.show_main());
         }
     }
 
@@ -358,7 +382,7 @@ impl App {
             if let Some(app) = weak.upgrade() {
                 app.defer_tray_action(|app| {
                     let result = app.show_main();
-                    app.report(result, "");
+                    app.report_error(result);
                 });
             }
         });
@@ -367,7 +391,7 @@ impl App {
             if let Some(app) = weak.upgrade() {
                 app.defer_tray_action(move |app| {
                     let result = app.show_settings(precise);
-                    app.report(result, "");
+                    app.report_error(result);
                 });
             }
         });
@@ -376,7 +400,7 @@ impl App {
             if let Some(app) = weak.upgrade() {
                 app.defer_tray_action(|app| {
                     let result = app.show_main();
-                    app.report(result, "");
+                    app.report_error(result);
                     if let Some(window) = app.main_window.borrow().as_ref() {
                         window.invoke_show_about();
                     }
@@ -386,7 +410,9 @@ impl App {
         let weak = Rc::downgrade(self);
         self.tray.on_set_pause(move |minutes| {
             if let Some(app) = weak.upgrade() {
-                app.defer_tray_action(move |app| app.set_pause(minutes));
+                app.defer_tray_action(move |app| {
+                    app.set_pause(minutes);
+                });
             }
         });
         let weak = Rc::downgrade(self);
@@ -441,6 +467,10 @@ impl App {
         Ok(())
     }
 
+    fn knowledge_only(&self) -> bool {
+        self.library.borrow().settings.knowledge_only
+    }
+
     fn refresh_tray_navigation(&self) {
         let available = self
             .main_window
@@ -450,45 +480,79 @@ impl App {
         self.tray.set_settings_available(available);
     }
 
-    fn save_library_edit(&self, edit: impl FnOnce(&mut Library) -> AppResult<()>) -> AppResult<()> {
-        let mut candidate = self.library.borrow().clone();
-        edit(&mut candidate)?;
-        self.store.save(&candidate)?;
-        self.library.replace(candidate);
+    // A live control can refresh only its own fields. Full commits also
+    // rebuild the views and reschedule reminders after publication.
+    fn save_preferences(
+        &self,
+        edit: impl FnOnce(&mut Preferences<'_>) -> AppResult<()>,
+    ) -> AppResult<()> {
+        let commit = self.library.commit_preferences(edit)?;
+        self.publish_notice(commit, "");
+        Ok(())
+    }
+
+    fn commit_preferences(
+        self: &Rc<Self>,
+        edit: impl FnOnce(&mut Preferences<'_>) -> AppResult<()>,
+    ) -> AppResult<()> {
+        let commit = self.library.commit_preferences(edit)?;
+        self.publish_commit(commit, "");
         Ok(())
     }
 
     fn commit(self: &Rc<Self>, edit: impl FnOnce(&mut Library) -> AppResult<()>) -> AppResult<()> {
-        let previous_language = self.library.borrow().settings.interface_language;
-        self.save_library_edit(edit)?;
-        let language = {
-            let library = self.library.borrow();
-            self.knowledge_only.set(library.settings.knowledge_only);
-            self.floating.configure(&library.settings);
-            library.settings.interface_language
-        };
-        self.collect_media();
-        if !self.knowledge_only.get()
-            && let Err(error) = self.learner.borrow_mut().reconcile(&self.library.borrow())
-        {
-            self.pending_learning_error
-                .replace(Some(tr!("练习记录未能保存：{error}", error = error)));
+        self.commit_announced(edit, "")
+    }
+
+    fn commit_announced(
+        self: &Rc<Self>,
+        edit: impl FnOnce(&mut Library) -> AppResult<()>,
+        success: &str,
+    ) -> AppResult<()> {
+        let commit = self.library.commit(edit)?;
+        self.publish_commit(commit, success);
+        Ok(())
+    }
+
+    fn publish_commit(self: &Rc<Self>, commit: Commit, success: &str) {
+        self.floating.configure(&self.library.borrow().settings);
+        if commit.cards_changed {
+            self.collect_media();
         }
-        if language != previous_language {
-            i18n::activate(language);
-            i18n::apply_to_slint().map_err(|error| error.to_string())?;
-            self.read_autostart_status();
-            if let Some(window) = self.main_window.borrow().as_ref() {
-                window.set_math_functions(Self::palette_model(r#try::math_palette::FUNCTIONS));
-                window.set_math_symbols(Self::palette_model(r#try::math_palette::SYMBOLS));
-                window.set_message("".into());
-            }
-            log::info!(target: "try::app", "event=interface_language_changed preference={language:?}");
-        }
+        self.publish_notice(commit, success);
         self.refresh();
         self.arm_pause_expiry();
         self.arm_reminder();
-        Ok(())
+    }
+
+    fn publish_notice(&self, commit: Commit, success: &str) {
+        if commit.question_display_changed {
+            self.rendered_pack.set(None);
+        }
+        let mut warnings = Vec::new();
+        if let Some(language) = commit.language {
+            i18n::activate(language);
+            if let Err(error) = i18n::apply_to_slint() {
+                warnings.push(tr!("设置已保存，界面语言未能刷新：{error}", error = error));
+            }
+            self.read_autostart_status();
+            self.refresh_pack_transfer();
+            if let Some(window) = self.main_window.borrow().as_ref() {
+                window.set_math_functions(Self::palette_model(r#try::math_palette::FUNCTIONS));
+                window.set_math_symbols(Self::palette_model(r#try::math_palette::SYMBOLS));
+            }
+            log::info!(target: "try::app", "event=interface_language_changed preference={language:?}");
+        }
+        if let Some(error) = commit.history_warning {
+            warnings.push(tr!("练习记录未能保存：{error}", error = error));
+        }
+        if warnings.is_empty() {
+            self.notify(success, false);
+        } else {
+            let message = warnings.join("\n");
+            log::warn!(target: "try::app", "event=commit_warning reason={message}");
+            self.show_message(&message, true);
+        }
     }
 
     fn notify(&self, message: &str, is_error: bool) {
@@ -503,31 +567,31 @@ impl App {
             window.set_message(message.into());
             window.set_message_is_error(is_error);
         } else if is_error {
-            rfd::MessageDialog::new()
-                .set_title("Try")
-                .set_description(message)
-                .set_level(rfd::MessageLevel::Error)
-                .show();
+            Self::show_error_dialog(message);
         }
     }
 
-    fn report(&self, result: AppResult<()>, success_message: &str) {
-        match result {
-            Ok(()) => {
-                if let Some(error) = self.pending_learning_error.borrow_mut().take() {
-                    self.notify(&error, true);
-                } else {
-                    self.notify(success_message, false);
-                }
-            }
-            Err(error) => {
-                self.refresh();
-                self.notify(&error, true);
-            }
+    fn show_error_dialog(message: &str) {
+        rfd::MessageDialog::new()
+            .set_title("Try")
+            .set_description(message)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+
+    fn report_error(&self, result: AppResult<()>) {
+        if let Err(error) = result {
+            self.refresh();
+            self.notify(&error, true);
         }
     }
 
     fn quit(self: &Rc<Self>) {
+        self.review_save_timer.stop();
+        if let Err(error) = self.library.flush_answers() {
+            // The main window is about to be hidden and cannot paint a notice.
+            Self::show_error_dialog(&tr!("练习结果未能保存：{error}", error = error));
+        }
         self.close_structured_math();
         self.close_image_preview();
         log::info!(target: "try::app", "event=quit_requested");

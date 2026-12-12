@@ -2,6 +2,58 @@ import { Theme } from "theme.slint";
 import { EntranceMotion, FocusOutline, KeyboardFocus } from "controls.slint";
 import { ScrollView } from "std-widgets.slint";
 
+// Keep variable-length feedback and descriptions readable at the minimum
+// window size. Short notices do not add a stop to the keyboard sequence.
+export component ScrollableText inherits FocusScope {
+    in property <string> value;
+    in property <color> ink: Theme.muted;
+    in property <length> text-size: 12px;
+    in property <length> height-limit: 56px;
+    in property <bool> tab-stop: true;
+    out property <length> text-height: paragraph.preferred-height;
+    private property <bool> overflow: view.content-height > view.visible-height;
+    min-width: 0px; min-height: 0px;
+    preferred-height: min(root.height-limit, root.text-height);
+    vertical-stretch: 0;
+    focus-on-click: root.tab-stop && root.overflow;
+    focus-on-tab-navigation: root.tab-stop && root.overflow;
+    accessible-role: text; accessible-label: root.value;
+    changed value => { view.content-y = 0px; }
+
+    public function scroll-key(key: string) -> bool {
+        if !root.overflow { return false; }
+        let bottom = view.visible-height - view.content-height;
+        let page = max(16px, view.visible-height - 16px);
+        if key == Key.Home { view.content-y = 0px; }
+        else if key == Key.End { view.content-y = bottom; }
+        else if key == Key.PageDown || key == Key.DownArrow {
+            view.content-y = max(bottom, view.content-y - (key == Key.PageDown ? page : 16px));
+        } else if key == Key.PageUp || key == Key.UpArrow {
+            view.content-y = min(0px, view.content-y + (key == Key.PageUp ? page : 16px));
+        } else { return false; }
+        return true;
+    }
+    key-pressed(event) => {
+        if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+            && !event.modifiers.shift && root.scroll-key(event.text) { return accept; }
+        return reject;
+    }
+    view := ScrollView {
+        width: parent.width; height: parent.height;
+        horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
+        content-height: max(self.visible-height, root.text-height);
+        paragraph := Text {
+            x: 0px; y: max(0px, (view.visible-height - self.height) / 2);
+            width: max(0px, view.visible-width - 14px); height: self.preferred-height;
+            text: root.value; color: root.ink; font-size: root.text-size; wrap: word-wrap;
+        }
+    }
+    if root.has-focus && root.overflow : Rectangle {
+        x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+        border-width: 1px; border-color: Theme.focus; border-radius: 4px;
+    }
+}
+
 // Desktop actions share keyboard, pointer and accessibility behavior.
 export component DesktopButton inherits Rectangle {
     in property <bool> enabled: true;
@@ -109,10 +161,12 @@ export component ConfirmationDialog inherits Rectangle {
     init => { if root.opened { cancel-button.focus(); } }
     changed opened => {
         if root.opened {
+            details.content-y = 0px;
             entrance.play(root.animate-opening);
             cancel-button.focus();
         }
     }
+    changed error => { if root.opened && root.error != "" { details.content-y = 0px; } }
     private property <bool> has-alternate: root.alternate-label != "" && root.alternate-enabled;
     entrance := EntranceMotion { duration: 165ms; }
     Rectangle { width: parent.width; height: parent.height; background: Theme.scrim; opacity: entrance.alpha; }
@@ -127,7 +181,14 @@ export component ConfirmationDialog inherits Rectangle {
         focus-on-click: false;
         forward-focus: cancel-button;
         capture-key-pressed(event) => {
+            if event.repeat && (event.text == Key.Escape || event.text == Key.Return || event.text == Key.Space) { return accept; }
             if event.text == Key.Escape { root.cancelled(); return accept; }
+            let limit = min(0px, details.visible-height - details.content-height);
+            let page = max(16px, details.visible-height - 24px);
+            if event.text == Key.Home { details.content-y = 0px; return accept; }
+            if event.text == Key.End { details.content-y = limit; return accept; }
+            if event.text == Key.PageDown { details.content-y = max(limit, details.content-y - page); return accept; }
+            if event.text == Key.PageUp { details.content-y = min(0px, details.content-y + page); return accept; }
             if event.text == Key.Tab {
                 if event.modifiers.shift {
                     if cancel-button.has-focus { confirm-button.focus(); }
@@ -162,10 +223,13 @@ export component ConfirmationDialog inherits Rectangle {
                     details-content := VerticalLayout {
                         width: max(0px, details.visible-width - 14px);
                         spacing: 8px;
-                        Text { text: root.message; color: Theme.ink; font-size: 13px; wrap: word-wrap; }
                         if root.error != "" : Text {
-                            text: root.error; color: Theme.danger-ink; font-size: 13px; wrap: word-wrap;
+                            text: root.error; color: Theme.wrong-ink; font-size: 13px; wrap: word-wrap;
                             accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                        }
+                        Text {
+                            text: root.message; color: Theme.ink; font-size: 13px; wrap: word-wrap;
+                            accessible-role: text; accessible-label: self.text;
                         }
                     }
                 }
@@ -181,7 +245,9 @@ export component ConfirmationDialog inherits Rectangle {
                     confirm-button := DesktopButton {
                         text: root.confirm-label; primary: !alternate-button.visible;
                         destructive: !root.caution; caution: root.caution;
-                        activated => { root.confirmed(); }
+                        // On a retry the error may be unchanged, so the
+                        // error binding alone cannot reveal it again.
+                        activated => { details.content-y = 0px; root.confirmed(); }
                     }
                 }
             }
@@ -331,7 +397,7 @@ export component ActionMenu inherits Rectangle {
         width: 3px; height: 3px; border-radius: 1.5px;
         background: root.enabled ? Theme.muted : Theme.disabled;
     }
-    if keyboard.has-focus : FocusOutline { }
+    if keyboard.has-focus && root.enabled : FocusOutline { }
     keyboard := FocusScope {
         width: 0px; enabled: root.enabled;
         key-pressed(event) => { if event.text == Key.Return || event.text == Key.Space || event.text == Key.DownArrow { root.open(true); return accept; } return reject; }

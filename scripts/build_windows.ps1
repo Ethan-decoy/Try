@@ -5,6 +5,7 @@ param(
     [switch]$Distribution,
     [string]$NoticesDirectory = 'local_artifacts/open_source/distribution_notices',
     [switch]$DocTests,
+    [switch]$PerformanceChecks,
     [ValidateSet('update_driver')]
     [string]$Example,
     [switch]$NativeChecks,
@@ -74,6 +75,18 @@ New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
 
 if ($Distribution) {
     if ($Action -eq 'fmt') { throw 'Distribution requires build, test or clippy.' }
+    # Refresh only our default Windows-only cache. Explicit or cross-platform
+    # inventories belong to their caller and must pass verification as supplied.
+    $taskInventoryPath = Join-Path $NoticesDirectory 'inventory.json'
+    if ($Offline -and -not $PSBoundParameters.ContainsKey('NoticesDirectory') -and
+        (Test-Path -LiteralPath $taskInventoryPath -PathType Leaf)) {
+        $taskInventory = Get-Content -LiteralPath $taskInventoryPath -Raw -Encoding utf8 | ConvertFrom-Json
+        if ($taskInventory.format -eq 'try_third_party_inventory' -and $taskInventory.schema_version -eq 1 -and
+            @($taskInventory.targets).Count -eq 1 -and $taskInventory.targets[0] -eq 'x86_64-pc-windows-msvc' -and
+            $taskInventory.lock_sha256 -ne (Get-FileHash -LiteralPath 'Cargo.lock').Hash) {
+            & (Join-Path $PSScriptRoot 'prepare_third_party.ps1') -Offline -Targets 'x86_64-pc-windows-msvc' -OutputDirectory $NoticesDirectory | Out-Null
+        }
+    }
     & (Join-Path $PSScriptRoot 'prepare_embedded_notices.ps1') -NoticesDirectory $NoticesDirectory | Out-Null
 }
 
@@ -84,6 +97,13 @@ if ($Action -ne 'fmt') {
     $taskArguments += '--config', 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]'
     if ($Distribution) { $taskArguments += '--features', 'portable,distribution' }
     if ($Offline) { $taskArguments += '--offline' }
+}
+if ($PerformanceChecks) {
+    if ($Action -ne 'test' -or $NativeChecks -or $DocTests -or $Example) {
+        throw 'PerformanceChecks requires -Action test without NativeChecks, DocTests or Example.'
+    }
+    $taskArguments += '--lib', '--bin', 'try', '--', '--ignored', '--test-threads=1', '--nocapture',
+        'desktop_library_latency', 'maximum_profile_resource_check'
 }
 if ($NativeChecks) {
     if ($Action -ne 'test') { throw 'NativeChecks requires -Action test.' }

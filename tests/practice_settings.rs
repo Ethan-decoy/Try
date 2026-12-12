@@ -675,6 +675,64 @@ fn minimum_card_size_leaves_the_first_formula_keys_reachable() {
         math.get_keypad_top() + 16.0,
     );
     assert!(pressed.get());
+    // Native key dispatch should leave Space with the focused formula control.
+    assert!(!card.get_formula_control_focused());
+    key(&card, &adapter, Key::Tab);
+    assert!(card.get_formula_control_focused());
+    key(&card, &adapter, Key::Space);
+    assert!(!math.get_keypad_expanded());
+    assert!(!card.get_formula_control_focused());
+    card.hide().unwrap();
+}
+
+#[test]
+fn opening_the_keypad_after_a_long_cue_reveals_the_first_row_once() {
+    use slint::platform::WindowEvent;
+
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_pack_tag("Math".into());
+    card.set_prompt("A long cue. ".repeat(20).into());
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    let math = card.global::<MathInputState>();
+    math.set_practice(true);
+    math.set_open(true);
+    math.set_common_keys(ModelRc::new(VecModel::from(vec![MathKey {
+        label: "Fraction".into(),
+        token: "frac".into(),
+        ..Default::default()
+    }])));
+    let pressed = Rc::new(Cell::new(false));
+    let recorded = pressed.clone();
+    math.on_keypad(move |token, _| recorded.set(token == "frac"));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_resume_answer_input();
+    paint(&adapter);
+    click(
+        &card,
+        &adapter,
+        card.get_formula_button_center_x(),
+        card.get_formula_button_center_y(),
+    );
+    assert!(math.get_keypad_expanded());
+    save_preview("formula_after_long_cue", &paint(&adapter));
+    assert!(card.get_answer_footer_top() - card.get_answer_row_height() >= 49.5);
+    assert!(math.get_keypad_top() + 36.0 <= 50.0 + card.get_visible_content_height());
+    click(
+        &card,
+        &adapter,
+        math.get_keypad_left() + 16.0,
+        math.get_keypad_top() + 16.0,
+    );
+    assert!(pressed.get());
+    let position = card.get_content_scroll_y();
+    key(&card, &adapter, Key::PageUp);
+    assert!(card.get_content_scroll_y() > position);
     card.hide().unwrap();
 }
 
@@ -851,6 +909,193 @@ fn long_prompt_keeps_its_opening_visible_and_resumes_typing_at_the_caret() {
 }
 
 #[test]
+fn long_plain_answers_keep_the_caret_editable_across_resize_and_paste() {
+    use slint::platform::WindowEvent;
+
+    let (adapter, _elapsed_ms) = timed_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_resize_available(true);
+    card.set_card_height(288.0);
+    card.set_prompt("Recall".into());
+    card.set_formula_input_allowed(false);
+    let weak = card.as_weak();
+    card.on_answer_edited(move |text| weak.unwrap().set_answer_text(text));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    card.invoke_focus_practice();
+    paint(&adapter);
+    let type_text = |text: &str| {
+        card.invoke_resume_answer_input();
+        card.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        card.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+        paint(&adapter)
+    };
+    let mut text = String::new();
+    for _ in 0..8 {
+        type_text("abcdefghij");
+        text.push_str("abcdefghij");
+        assert_eq!(card.get_answer_text(), text.as_str());
+    }
+    let long_answer = paint(&adapter);
+    save_preview("long_plain_answer", &long_answer);
+    let right = card.get_answer_footer_left() + card.get_answer_footer_width() - 13.0;
+    check_plain_caret(&card, &adapter, &long_answer, right as usize);
+    for width in [600, 320] {
+        adapter.set_size(PhysicalSize::new(width, 288));
+        paint(&adapter);
+        key(&card, &adapter, Key::Backspace);
+        text.pop();
+        assert_eq!(card.get_answer_text(), text.as_str());
+    }
+    key(&card, &adapter, Key::Home);
+    let left = card.get_answer_footer_left() + 13.0;
+    check_plain_caret(&card, &adapter, &paint(&adapter), left as usize);
+    type_text("前");
+    text.insert(0, '前');
+    assert_eq!(card.get_answer_text(), text.as_str());
+    key(&card, &adapter, Key::End);
+    check_plain_caret(&card, &adapter, &paint(&adapter), right as usize);
+    let paste = "一次输入多字".repeat(12);
+    save_preview("long_plain_answer_pasted", &type_text(&paste));
+    text.push_str(&paste);
+    key(&card, &adapter, Key::Backspace);
+    text.pop();
+    assert_eq!(card.get_answer_text(), text.as_str());
+    card.hide().unwrap();
+}
+
+#[test]
+fn a_growing_formula_keeps_the_caret_visible_after_a_long_cue() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_pack_tag("Math".into());
+    card.set_prompt("A long cue. ".repeat(20).into());
+    let math = card.global::<MathInputState>();
+    math.set_practice(true);
+    math.set_open(true);
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_focus_practice();
+    paint(&adapter);
+    assert_eq!(
+        card.get_content_scroll_y(),
+        0.0,
+        "Show the opening of the cue first"
+    );
+    card.invoke_resume_answer_input();
+    paint(&adapter);
+    let position = card.get_content_scroll_y();
+    math.set_formula(MathInputView {
+        content_height: 113.0,
+        caret_y: 82.0,
+        caret_height: 25.0,
+        has_content: true,
+        ..Default::default()
+    });
+    paint(&adapter);
+    assert!(card.get_content_scroll_y() < position);
+    assert!(!card.get_focused_answer_clipped());
+    assert!(card.get_answer_footer_top() <= 50.5 + card.get_visible_content_height());
+    key(&card, &adapter, Key::PageUp);
+    assert!(card.get_content_scroll_y() > position);
+    card.hide().unwrap();
+}
+
+fn check_plain_caret(
+    card: &PracticeWindow,
+    adapter: &MinimalSoftwareWindow,
+    frame: &SharedPixelBuffer<Rgb8Pixel>,
+    expected_x: usize,
+) {
+    use slint::platform::WindowEvent;
+
+    let width = frame.width() as usize;
+    let left = card.get_answer_footer_left().ceil() as usize + 3;
+    let right = (card.get_answer_footer_left() + card.get_answer_footer_width()) as usize - 3;
+    let top = (card.get_answer_footer_top() - card.get_answer_row_height()).ceil() as usize + 3;
+    let bottom = card.get_answer_footer_top() as usize - 3;
+
+    // Compare the input interior so the outline and platform caret color
+    // cannot be mistaken for a missing or off-center caret.
+    card.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(false));
+    let unfocused = paint(adapter);
+    card.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let mut painted_columns = (left..right).filter(|&x| {
+        (top..bottom).any(|y| {
+            let index = y * width + x;
+            let shown = frame.as_slice()[index];
+            let hidden = unfocused.as_slice()[index];
+            shown.r.abs_diff(hidden.r) > 40
+                || shown.g.abs_diff(hidden.g) > 40
+                || shown.b.abs_diff(hidden.b) > 40
+        })
+    });
+    let caret = painted_columns
+        .next()
+        .expect("the answer field renders a visible caret");
+    assert!(
+        caret.abs_diff(expected_x) <= 2 && painted_columns.all(|x| x.abs_diff(expected_x) <= 2),
+        "caret at {caret}, expected {expected_x} in a {width}-pixel card"
+    );
+}
+
+#[test]
+fn a_picture_only_cue_leaves_room_for_the_answer_at_minimum_size() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_pack_tag("Pictures".into());
+    card.set_has_prompt(false);
+    card.set_formula_input_allowed(false);
+    card.set_standard_answer("Blue".into());
+    let blue = Rgb8Pixel {
+        r: 80,
+        g: 130,
+        b: 190,
+    };
+    let mut portrait = SharedPixelBuffer::<Rgb8Pixel>::new(120, 240);
+    portrait.make_mut_slice().fill(blue);
+    card.set_question_image(slint::Image::from_rgb8(portrait));
+    card.set_question_image_width(120.0);
+    card.set_question_image_height(240.0);
+    let opened = Rc::new(Cell::new(0));
+    let previews = opened.clone();
+    card.on_preview_question_image(move || previews.set(previews.get() + 1));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    for (name, knowledge) in [("picture_answer", false), ("picture_knowledge", true)] {
+        card.set_knowledge_only(knowledge);
+        let frame = paint(&adapter);
+        save_preview(name, &frame);
+        assert!(card.get_content_height() <= card.get_visible_content_height() + 0.5);
+        let pixels = frame.as_slice();
+        let height = pixels
+            .chunks_exact(320)
+            .filter(|row| row[160] == blue)
+            .count();
+        let width = pixels
+            .chunks_exact(320)
+            .map(|row| row.iter().filter(|pixel| **pixel == blue).count())
+            .max()
+            .unwrap();
+        assert!(height >= 96 && height.abs_diff(width * 2) <= 2);
+        click(&card, &adapter, 160.0, 100.0);
+    }
+    assert_eq!(opened.get(), 2);
+    card.hide().unwrap();
+}
+
+#[test]
 fn resized_practice_card_centers_short_answers_and_keeps_long_content_reachable() {
     use slint::LogicalPosition;
     use slint::platform::WindowEvent;
@@ -875,36 +1120,7 @@ fn resized_practice_card_centers_short_answers_and_keeps_long_content_reachable(
         paint(&adapter)
     };
     let check_caret = |frame: &SharedPixelBuffer<Rgb8Pixel>| {
-        let width = frame.width() as usize;
-        let left = card.get_answer_footer_left().ceil() as usize + 3;
-        let right = (card.get_answer_footer_left() + card.get_answer_footer_width()) as usize - 3;
-        let top = (card.get_answer_footer_top() - card.get_answer_row_height()).ceil() as usize + 3;
-        let bottom = card.get_answer_footer_top() as usize - 3;
-
-        // Compare the input interior so the outline and platform caret color
-        // cannot be mistaken for a missing or off-center caret.
-        card.window()
-            .dispatch_event(WindowEvent::WindowActiveChanged(false));
-        let unfocused = paint(&adapter);
-        card.window()
-            .dispatch_event(WindowEvent::WindowActiveChanged(true));
-        let mut painted_columns = (left..right).filter(|&x| {
-            (top..bottom).any(|y| {
-                let index = y * width + x;
-                let shown = frame.as_slice()[index];
-                let hidden = unfocused.as_slice()[index];
-                shown.r.abs_diff(hidden.r) > 40
-                    || shown.g.abs_diff(hidden.g) > 40
-                    || shown.b.abs_diff(hidden.b) > 40
-            })
-        });
-        let caret = painted_columns
-            .next()
-            .expect("the empty answer field renders a visible caret");
-        assert!(
-            caret.abs_diff(width / 2) <= 2 && painted_columns.all(|x| x.abs_diff(width / 2) <= 2),
-            "caret at {caret} in a {width}-pixel card"
-        );
+        check_plain_caret(&card, &adapter, frame, frame.width() as usize / 2);
     };
     let compact = resize(320, 288);
     let compact_footer = card.get_answer_footer_top();
@@ -1170,6 +1386,183 @@ fn hiding_card_hints_keeps_shortcuts_and_corrections_available() {
 }
 
 #[test]
+fn quiet_hours_reveal_the_saved_schedule_and_errors_in_a_short_window() {
+    let adapter = software_window();
+    let main = MainWindow::new().unwrap();
+    slint::select_bundled_translation("en").unwrap();
+    adapter.set_size(PhysicalSize::new(720, 480));
+    main.set_current_tab(1);
+    main.set_quiet_summary("22:00–next day 08:00".into());
+    let weak = main.as_weak();
+    main.on_set_quiet_enabled(move |on| weak.unwrap().set_quiet_hours_enabled(on));
+    let weak = main.as_weak();
+    main.on_discard_quiet_range(move || {
+        let main = weak.unwrap();
+        main.set_quiet_end("08:00".into());
+        main.set_quiet_time_dirty(false);
+        main.set_quiet_time_error("".into());
+    });
+    main.show().unwrap();
+    paint(&adapter);
+    let center = |label: &str| {
+        ItemRc::new_root(WindowInner::from_pub(main.window()).component())
+            .visit_descendants(|item| {
+                if item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|text| text.contains(label))
+                {
+                    return ControlFlow::Break(item.map_to_window(item.geometry().center()));
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap_or_else(|| panic!("missing settings item {label}"))
+    };
+    let activate = |label| {
+        let p = center(label);
+        click(&main, &adapter, p.x, p.y);
+    };
+    let bottom = main.get_question_area_top() + main.get_question_area_height();
+    let top = center("Interval").y;
+    activate("Quiet hours");
+    assert!(main.get_quiet_hours_enabled());
+    assert!(center("22:00–next day 08:00").y < bottom - 6.0);
+    assert!(center("22:00–next day 08:00").y > center("Quiet hours start").y + 24.0);
+    main.set_quiet_end("07:6".into());
+    main.set_quiet_time_dirty(true);
+    main.set_quiet_time_error("Enter a time in HH:mm format.".into());
+    paint(&adapter);
+    assert!(center("Interval").y > main.get_settings_content_top());
+    assert!(center("Enter a time in HH:mm format.").y < bottom - 6.0);
+    assert!(center("22:00–next day 08:00").y < bottom - 6.0);
+    assert!(center("Revert").y > center("Quiet hours end").y + 24.0);
+    save_preview("quiet_hours_error_minimum", &paint(&adapter));
+    activate("Revert");
+    assert!(!main.get_quiet_time_dirty());
+    save_preview("quiet_hours_reverted_minimum", &paint(&adapter));
+    activate("Quiet hours");
+    assert!(!main.get_quiet_hours_enabled());
+    assert_eq!(center("Interval").y, top, "the top row is reachable again");
+}
+
+#[test]
+fn precise_time_typing_replaces_the_value_and_enter_respects_close_focus() {
+    use slint::platform::WindowEvent;
+
+    let adapter = software_window();
+    let main = MainWindow::new().unwrap();
+    adapter.set_size(PhysicalSize::new(880, 640));
+    let minutes = Rc::new(Cell::new(None));
+    let saved = minutes.clone();
+    main.on_set_pause(move |value| {
+        saved.set(Some(value));
+        true
+    });
+    main.show().unwrap();
+    main.invoke_show_pause_details();
+    paint(&adapter);
+    key(&main, &adapter, Key::UpArrow);
+    main.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    key(&main, &adapter, Key::Tab);
+    main.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    key(&main, &adapter, Key::Return);
+    assert_eq!(minutes.get(), None, "Enter on Close must cancel the edit");
+
+    main.invoke_show_pause_details();
+    paint(&adapter);
+    for digit in ["3", "5"] {
+        main.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: digit.into() });
+        main.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: digit.into() });
+    }
+    key(&main, &adapter, Key::Return);
+    assert_eq!(minutes.get(), Some(35));
+}
+
+#[test]
+fn precise_time_submits_only_the_complete_integer_draft() {
+    use slint::platform::WindowEvent;
+    let adapter = software_window();
+    let main = MainWindow::new().unwrap();
+    adapter.set_size(PhysicalSize::new(880, 640));
+    main.set_current_tab(1);
+    main.set_feedback_seconds(8);
+    let seconds = Rc::new(Cell::new(None));
+    let captured = seconds.clone();
+    main.on_set_feedback(move |n| {
+        captured.set(Some(n));
+        true
+    });
+    let minutes = Rc::new(Cell::new(None));
+    let captured = minutes.clone();
+    main.on_set_pause(move |n| {
+        captured.set(Some(n));
+        true
+    });
+    main.show().unwrap();
+    paint(&adapter);
+    let open_seconds = || {
+        click(
+            &main,
+            &adapter,
+            main.get_settings_left() + main.get_settings_width() - 32.0,
+            main.get_settings_content_top() + 72.0,
+        );
+    };
+    let type_text = |text: &str| {
+        for ch in text.chars() {
+            let text: slint::SharedString = ch.to_string().into();
+            main.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            main.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            paint(&adapter);
+        }
+    };
+    let press = |k| key(&main, &adapter, k);
+    for draft in ["61", "90", "0", "", "1.5", "1e1", "1234567890"] {
+        open_seconds();
+        press(Key::End);
+        press(Key::Backspace);
+        type_text(draft);
+        press(Key::Return);
+        assert_eq!(seconds.get(), None, "submitted an invalid draft {draft:?}");
+        if draft == "61" {
+            // The popup must remain editable, with both digits intact.
+            press(Key::Backspace);
+            type_text("0");
+            press(Key::Return);
+            assert_eq!(seconds.take(), Some(60));
+        } else {
+            press(Key::Escape);
+        }
+    }
+    open_seconds();
+    press(Key::DownArrow);
+    press(Key::Return);
+    assert_eq!(seconds.get(), Some(7), "Escape discards the previous draft");
+    for draft in ["1450", "2000", "1", "1440"] {
+        main.invoke_show_pause_details();
+        paint(&adapter);
+        press(Key::End);
+        for _ in 0..3 {
+            press(Key::Backspace);
+        }
+        type_text(draft);
+        press(Key::Return);
+        let expected = draft.parse::<i32>().ok().filter(|v| (1..=1440).contains(v));
+        assert_eq!(minutes.take(), expected, "pause draft {draft}");
+        if expected.is_none() {
+            press(Key::Escape);
+        }
+    }
+}
+
+#[test]
 fn correct_and_knowledge_controls_dispatch_independently() {
     let adapter = software_window();
     let main = MainWindow::new().unwrap();
@@ -1211,6 +1604,7 @@ fn correct_and_knowledge_controls_dispatch_independently() {
             "31 秒（自定）",
         ]));
         main.set_knowledge_selection(4);
+        true
     });
     let precise_feedback = Rc::new(Cell::new(0));
     let captured = precise_feedback.clone();
@@ -1220,6 +1614,7 @@ fn correct_and_knowledge_controls_dispatch_independently() {
         let main = weak.unwrap();
         main.set_feedback_seconds(value);
         main.set_feedback_selection(1);
+        true
     });
 
     main.show().unwrap();
@@ -1273,4 +1668,383 @@ fn correct_and_knowledge_controls_dispatch_independently() {
             save_preview(name, &paint(&adapter));
         }
     }
+}
+
+#[test]
+fn a_plain_enter_can_reach_an_empty_field_below_the_opening_cue() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_prompt("Read the entire cue first. ".repeat(24).into());
+    card.set_formula_input_allowed(false);
+    let weak = card.as_weak();
+    card.on_submit_answer(move |_| weak.unwrap().set_input_error("Enter an answer".into()));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_focus_practice();
+    paint(&adapter);
+    assert_eq!(card.get_content_scroll_y(), 0.0);
+    assert!(card.get_focused_answer_clipped());
+
+    // The first PageDown should move one viewport or less.
+    card.invoke_prepare_card_shortcut();
+    key(&card, &adapter, Key::PageDown);
+    let distance = -card.get_content_scroll_y();
+    assert!(distance > 0.0 && distance <= card.get_visible_content_height());
+    assert!(card.get_answer_footer_top() > 24.0 + card.get_visible_content_height());
+
+    // Simulate the native pre-dispatch reveal, then deliver Enter once.
+    card.invoke_focus_new_question_type();
+    paint(&adapter);
+    assert!(card.get_focused_answer_clipped());
+    card.invoke_resume_answer_input();
+    assert!(!card.get_focused_answer_clipped());
+    assert!(card.get_input_error().is_empty());
+    key(&card, &adapter, Key::Return);
+    assert_eq!(card.get_input_error(), "Enter an answer");
+    assert!(card.get_answer_footer_top() < 24.0 + card.get_visible_content_height());
+
+    card.set_input_error("".into());
+    card.invoke_focus_new_question_type();
+    paint(&adapter);
+    assert!(card.get_focused_answer_clipped());
+    card.invoke_open_context_menu(70.0, 70.0);
+    paint(&adapter);
+    assert!(!card.get_focused_answer_clipped());
+    key(&card, &adapter, Key::Escape);
+    assert!(card.get_input_error().is_empty());
+    assert_eq!(card.get_content_scroll_y(), 0.0);
+    key(&card, &adapter, Key::Return);
+    assert_eq!(card.get_input_error(), "Enter an answer");
+    card.hide().unwrap();
+}
+
+#[test]
+fn clipped_formula_input_recovers_enter_paging_and_menu_dismissal() {
+    use slint::platform::WindowEvent;
+
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_prompt("Evaluate".into());
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    let math = card.global::<MathInputState>();
+    math.set_practice(true);
+    math.set_open(true);
+    math.set_keypad_expanded(true);
+    let submissions = Rc::new(Cell::new(0));
+    let count = submissions.clone();
+    card.on_submit_answer(move |_| count.set(count.get() + 1));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    card.invoke_focus_practice();
+    paint(&adapter);
+    // The symbols page is taller than the outer viewport.
+    click(
+        &card,
+        &adapter,
+        math.get_keypad_left() + math.get_keypad_width() * 0.75,
+        math.get_keypad_top() - 22.0,
+    );
+    let scroll_to_keys = || {
+        card.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(18.0, 80.0),
+            delta_x: 0.0,
+            delta_y: -1000.0,
+        });
+        paint(&adapter);
+        assert!(
+            card.get_answer_footer_top() < 24.0,
+            "{}",
+            card.get_answer_footer_top()
+        );
+    };
+    scroll_to_keys();
+    // Mirror the native pre-dispatch step for Enter.
+    assert!(card.get_focused_answer_clipped());
+    card.invoke_resume_answer_input();
+    key(&card, &adapter, Key::Return);
+    assert_eq!(submissions.get(), 1);
+    assert!(math.get_keypad_expanded());
+    scroll_to_keys();
+    let position = card.get_content_scroll_y();
+    // Another pointer event after scrolling must not lose the first key
+    // or pull the viewport back to the formula.
+    assert!(card.get_focused_answer_clipped());
+    card.invoke_prepare_card_shortcut();
+    card.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(18.0, 81.0),
+    });
+    paint(&adapter);
+    assert_eq!(card.get_content_scroll_y(), position);
+    key(&card, &adapter, Key::PageUp);
+    assert!(card.get_content_scroll_y() > position);
+    card.invoke_focus_practice();
+    paint(&adapter);
+    scroll_to_keys();
+    card.invoke_open_context_menu(70.0, 70.0);
+    paint(&adapter);
+    key(&card, &adapter, Key::Escape);
+    assert!(!card.get_context_menu_open());
+    assert_eq!(submissions.get(), 1);
+    key(&card, &adapter, Key::Return);
+    assert_eq!(submissions.get(), 2);
+    card.hide().unwrap();
+}
+
+#[test]
+fn paging_from_a_short_choice_keeps_keyboard_navigation() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_prompt("Choose".into());
+    card.set_answer_mode(1);
+    card.set_options(ModelRc::new(VecModel::from(vec![
+        AnswerOption {
+            label: "First".into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "A much longer alternative. ".repeat(20).into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "Third".into(),
+            ..Default::default()
+        },
+    ])));
+    let chosen = Rc::new(Cell::new(-1));
+    let selected = chosen.clone();
+    card.on_choose_answer(move |index| selected.set(index));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_focus_practice();
+    key(&card, &adapter, Key::Tab);
+    key(&card, &adapter, Key::DownArrow);
+    key(&card, &adapter, Key::Return);
+    assert_eq!(chosen.get(), 0);
+    key(&card, &adapter, Key::PageDown);
+    assert!(card.invoke_option_center_y(0) < 0.0);
+    key(&card, &adapter, Key::Home);
+    assert_eq!(card.get_content_scroll_y(), 0.0);
+    card.hide().unwrap();
+}
+
+#[test]
+fn tabbing_across_a_tall_option_keeps_each_choice_visible_and_actionable() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_card_height(288.0);
+    card.set_pack_tag("Words".into());
+    card.set_prompt("A long cue. ".repeat(20).into());
+    card.set_answer_mode(1);
+    card.set_options(ModelRc::new(VecModel::from(vec![
+        AnswerOption {
+            label: "First".into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "Very long alternative. ".repeat(13).into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "Third".into(),
+            ..Default::default()
+        },
+    ])));
+    let chosen = Rc::new(Cell::new(-1));
+    let selected = chosen.clone();
+    card.on_choose_answer(move |index| selected.set(index));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_focus_practice();
+    key(&card, &adapter, Key::Tab);
+    key(&card, &adapter, Key::Tab);
+    // The middle option is taller than the viewport. Start with its first line.
+    save_preview("tall_option_keyboard_focus", &paint(&adapter));
+    let top = card.invoke_option_center_y(0) + 24.0 + 6.0;
+    assert!((top - 50.0).abs() <= 1.0, "middle option starts at {top}");
+    key(&card, &adapter, Key::Return);
+    assert_eq!(chosen.get(), 1);
+    key(&card, &adapter, Key::Tab);
+    assert!(card.invoke_option_center_y(2) + 24.0 <= 50.5 + card.get_visible_content_height());
+    key(&card, &adapter, Key::Space);
+    assert_eq!(chosen.get(), 2);
+    card.hide().unwrap();
+}
+
+#[test]
+fn narrowing_the_card_keeps_the_visible_correction_but_respects_reading_the_cue() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.set_resize_available(true);
+    card.set_card_width(640.0);
+    card.set_card_height(288.0);
+    card.set_pack_tag("Words".into());
+    card.set_prompt("A long cue. ".repeat(20).into());
+    card.set_answer_text("mistake".into());
+    card.set_standard_answer("Correct answer".into());
+    card.set_formula_input_allowed(false);
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(640, 288));
+    card.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.set_feedback(2);
+    card.invoke_focus_answer();
+    paint(&adapter);
+    let resize = |width| {
+        card.set_resizing(true);
+        paint(&adapter);
+        adapter.set_size(PhysicalSize::new(width, 288));
+        paint(&adapter);
+        card.set_card_width(width as f32);
+        card.set_resizing(false);
+        paint(&adapter);
+    };
+    resize(320);
+    save_preview("correction_after_narrowing", &paint(&adapter));
+    assert!(card.get_answer_footer_top() + 20.0 <= 50.5 + card.get_visible_content_height());
+    key(&card, &adapter, Key::Home);
+    assert_eq!(card.get_content_scroll_y(), 0.0);
+    resize(420);
+    resize(320);
+    assert_eq!(card.get_content_scroll_y(), 0.0);
+    card.hide().unwrap();
+}
+
+#[test]
+fn a_correction_reveals_the_answer_once_without_trapping_the_scroll_position() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    card.set_card_height(288.0);
+    card.set_prompt(
+        "A long cue that takes several lines to read. "
+            .repeat(9)
+            .into(),
+    );
+    card.set_standard_answer("The standard answer".into());
+    card.set_answer_text("My first guess".into());
+    card.set_formula_input_allowed(false);
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    card.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    paint(&adapter);
+    card.invoke_focus_practice();
+    paint(&adapter);
+    let top = || card.get_answer_footer_top() - card.get_answer_row_height();
+    let bottom = || 24.0 + card.get_visible_content_height();
+    assert!(top() > bottom());
+    let correct = || {
+        card.set_feedback(2);
+        card.invoke_focus_answer();
+        paint(&adapter)
+    };
+    let preview = correct();
+    assert!(top() >= 24.0);
+    assert!(card.get_answer_footer_top() + 20.0 <= bottom());
+    save_preview("practice_long_correction", &preview);
+    key(&card, &adapter, Key::Home);
+    assert_eq!(card.get_content_scroll_y(), 0.0);
+
+    // For a very long correction, start at its first line, not the last one.
+    card.set_feedback(0);
+    card.set_standard_answer("A line in a very long answer. ".repeat(15).into());
+    paint(&adapter);
+    correct();
+    assert!(card.get_answer_row_height() > card.get_visible_content_height());
+    assert!((top() - 24.0).abs() < 1.0);
+    key(&card, &adapter, Key::End);
+    assert!(card.get_answer_footer_top() + 20.0 <= bottom());
+
+    // A long distractor must not leave the short correct option in the
+    // middle of an oversized blank tile outside the visible area.
+    card.set_feedback(0);
+    card.set_answer_mode(1);
+    card.set_options(ModelRc::new(VecModel::from(vec![
+        AnswerOption {
+            label: "hurry".into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "A much longer alternative. ".repeat(20).into(),
+            ..Default::default()
+        },
+        AnswerOption {
+            label: "pause".into(),
+            ..Default::default()
+        },
+    ])));
+    card.set_selected_option(0);
+    card.set_correct_option(2);
+    paint(&adapter);
+    card.invoke_focus_new_question_type();
+    assert!(card.get_stacked_options());
+    assert!(card.get_answer_row_height() > card.get_visible_content_height());
+    let chosen = Rc::new(Cell::new(-1));
+    let selected = chosen.clone();
+    card.on_choose_answer(move |index| selected.set(index));
+    key(&card, &adapter, Key::End);
+    click(
+        &card,
+        &adapter,
+        card.invoke_option_center_x(2),
+        card.invoke_option_center_y(2),
+    );
+    assert_eq!(chosen.get(), 2);
+    card.invoke_focus_new_question_type();
+    let preview = correct();
+    assert!(card.get_answer_footer_top() <= bottom() + 0.5);
+    assert!(card.get_answer_footer_top() - 48.0 >= 24.0);
+    save_preview("practice_stacked_feedback", &preview);
+    card.hide().unwrap();
+}
+
+#[test]
+fn a_recording_notice_keeps_shortcuts_visible_and_success_is_more_than_color() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    slint::select_bundled_translation("en").unwrap();
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    card.set_card_height(288.0);
+    card.set_prompt("hesitate".into());
+    card.set_formula_input_allowed(false);
+    card.set_learning_unavailable(true);
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+
+    let with_hint = paint(&adapter);
+    save_preview("practice_recording_notice", &with_hint);
+    let position = card.get_answer_footer_top();
+    card.set_show_practice_hints(false);
+    let notice_only = paint(&adapter);
+    assert!(footer_has_text(&card, &notice_only));
+    assert!(notice_only.as_bytes() != with_hint.as_bytes());
+    assert_eq!(card.get_answer_footer_top(), position);
+
+    card.set_learning_unavailable(false);
+    assert!(!footer_has_text(&card, &paint(&adapter)));
+    card.set_input_error("Enter an answer".into());
+    save_preview("practice_empty_answer", &paint(&adapter));
+    card.set_input_error("".into());
+    card.set_answer_text("pause".into());
+    card.set_feedback(1);
+    let success = paint(&adapter);
+    assert!(footer_has_text(&card, &success));
+    save_preview("practice_success", &success);
+    card.hide().unwrap();
 }

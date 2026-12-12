@@ -178,13 +178,11 @@ fn practice_text_phase(checks: Rc<AnswerChecks>, case: u8, stage: u8) {
                 };
                 app.close_practice();
                 app.set_knowledge_mode(knowledge);
-                {
-                    let mut library = app.library.borrow_mut();
+                change_profile(app, |library| {
                     let card = &mut library.packs[0].cards[0];
                     card.prompt = prompt;
                     card.answer = answer;
-                    app.store.save(&library).unwrap();
-                }
+                });
                 app.show_practice().unwrap();
                 practice_text_phase(checks.clone(), case, 1);
                 return;
@@ -772,11 +770,11 @@ fn native_adaptive_practice() {
     let active = app.clone();
     Timer::single_shot(Duration::from_millis(400), move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert!(!active.learner.borrow().is_loaded());
+            assert!(!active.library.is_learning_active());
             main_window(&active).invoke_toggle_knowledge_mode();
             active.show_practice().unwrap();
             assert!(practice_window(&active).get_knowledge_only());
-            assert!(!active.learner.borrow().is_loaded());
+            assert!(!active.library.is_learning_active());
             assert!(!learning_path.exists());
             practice_window(&active).invoke_dismiss();
             assert!(!learning_path.exists());
@@ -786,7 +784,7 @@ fn native_adaptive_practice() {
             active.show_practice().unwrap();
             let window = practice_window(&active);
             assert!(!window.get_knowledge_only());
-            assert!(active.learner.borrow().is_loaded());
+            assert!(active.library.is_learning_active());
             window.invoke_submit_answer("".into());
             window.invoke_submit_answer("sqrt(".into());
             assert!(!learning_path.exists());

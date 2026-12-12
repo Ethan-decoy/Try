@@ -90,7 +90,13 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                     FloatingWindow::activate(checks.probe.window());
                     app.show_practice_with_origin(PracticeOrigin::Reminder)
                         .unwrap();
-                    assert!(app.practice.borrow().as_ref().unwrap().awaiting_interaction);
+                    assert!(
+                        app.practice
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .awaiting_interaction()
+                    );
                 }
                 5 => {
                     let window = practice_window(app);
@@ -242,7 +248,13 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                     );
                     assert!(checks.probe.get_input_text().contains('Y'));
                     assert!(practice_window(app).get_answer_text().is_empty());
-                    assert!(app.practice.borrow().as_ref().unwrap().awaiting_interaction);
+                    assert!(
+                        app.practice
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .awaiting_interaction()
+                    );
                     assert!(
                         app.practice
                             .borrow()
@@ -285,7 +297,13 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                 }
                 10 => {
                     let window = practice_window(app);
-                    assert!(!app.practice.borrow().as_ref().unwrap().awaiting_interaction);
+                    assert!(
+                        !app.practice
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .awaiting_interaction()
+                    );
                     assert!(
                         app.practice
                             .borrow()
@@ -357,7 +375,13 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                 }
                 15 => {
                     let window = practice_window(app);
-                    assert!(app.practice.borrow().as_ref().unwrap().awaiting_interaction);
+                    assert!(
+                        app.practice
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .awaiting_interaction()
+                    );
                     assert_eq!(
                         unsafe { GetForegroundWindow() },
                         native_handle(checks.probe.window())
@@ -380,10 +404,16 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                 }
                 16 => {
                     assert!(
-                        app.practice.borrow().as_ref().unwrap().answered,
+                        app.practice.borrow().as_ref().unwrap().answered(),
                         "The first click both activates and answers a multiple-choice card"
                     );
-                    assert!(!app.practice.borrow().as_ref().unwrap().awaiting_interaction);
+                    assert!(
+                        !app.practice
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .awaiting_interaction()
+                    );
                     let pack_id = app
                         .practice
                         .borrow()
@@ -394,13 +424,8 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                         .pack_id
                         .clone();
                     assert_eq!(
-                        app.learner
-                            .borrow()
-                            .pack_summary(
-                                &app.library.borrow(),
-                                &pack_id,
-                                chrono::Utc::now().timestamp()
-                            )
+                        app.library
+                            .pack_summary(&pack_id, chrono::Utc::now().timestamp())
                             .effective_reviews,
                         1,
                         "The first click records exactly one review"
@@ -419,7 +444,7 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                 17 => type_into_foreground(native_handle(practice_window(app).window()), "1"),
                 18 => {
                     assert!(
-                        app.practice.borrow().as_ref().unwrap().answered,
+                        app.practice.borrow().as_ref().unwrap().answered(),
                         "Number keys answer the focused multiple-choice card"
                     );
                     app.close_practice();
@@ -433,13 +458,13 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                 19 => type_into_foreground(native_handle(practice_window(app).window()), "1"),
                 20 => {
                     assert!(
-                        app.practice.borrow().as_ref().unwrap().answered,
+                        app.practice.borrow().as_ref().unwrap().answered(),
                         "Number keys answer the focused true/false card"
                     );
                     app.close_practice();
                     app.show_main().unwrap();
                     main_window(app).invoke_toggle_knowledge_mode();
-                    assert!(app.knowledge_only.get());
+                    assert!(app.knowledge_only());
                     app.close_main();
                     FloatingWindow::activate(checks.probe.window());
                     app.show_practice_with_origin(PracticeOrigin::Reminder)
@@ -488,7 +513,7 @@ fn practice_focus_phase(checks: Rc<PracticeFocusChecks>, phase: u8) {
                     FloatingWindow::activate(checks.probe.window());
                     // Exercise the real timer error path without eligible content.
                     // It must log the failure instead of opening a modal dialog.
-                    app.library.borrow_mut().packs.clear();
+                    change_profile(app, |library| library.settings.enabled_pack_ids.clear());
                     app.wait_for_reminder(
                         chrono::Local::now() + chrono::Duration::milliseconds(30),
                     );

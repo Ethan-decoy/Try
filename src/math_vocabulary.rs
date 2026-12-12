@@ -178,36 +178,19 @@ pub(crate) fn math_char(c: char) -> bool {
     glyph(c).is_some() || "ℝℤℕℚℂ√°".contains(c)
 }
 
-/// Keep copied Unicode scripts equivalent to keyboard-built script slots.
-pub(crate) fn normalize(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut mode = None;
-    for c in input.chars() {
-        let script = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ"
-            .chars()
-            .position(|s| s == c)
-            .map(|index| ('^', "0123456789+-n".as_bytes()[index] as char))
-            .or_else(|| {
-                "₀₁₂₃₄₅₆₇₈₉₊₋"
-                    .chars()
-                    .position(|s| s == c)
-                    .map(|index| ('_', "0123456789+-".as_bytes()[index] as char))
-            });
-        let next_mode = script.map(|(kind, _)| kind);
-        if mode != next_mode {
-            if mode.is_some() {
-                output.push(')');
-            }
-            if let Some(kind) = next_mode {
-                output.push(kind);
-                output.push('(');
-            }
-            mode = next_mode;
-        }
-        output.push(script.map_or(if c == '−' { '-' } else { c }, |(_, digit)| digit));
+/// Script marker and ordinary spelling of a Unicode script character.
+pub(crate) fn script(c: char) -> Option<(char, char)> {
+    if c.is_ascii() {
+        return None;
     }
-    if mode.is_some() {
-        output.push(')');
-    }
-    output
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ"
+        .chars()
+        .position(|s| s == c)
+        .map(|i| ('^', "0123456789+-n".as_bytes()[i] as char))
+        .or_else(|| {
+            "₀₁₂₃₄₅₆₇₈₉₊₋"
+                .chars()
+                .position(|s| s == c)
+                .map(|i| ('_', "0123456789+-".as_bytes()[i] as char))
+        })
 }

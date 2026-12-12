@@ -3,7 +3,11 @@ use super::*;
 use slint::winit_030::winit::event::{ElementState, Ime, KeyEvent};
 use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 
-fn starts_answer_input(event: &WindowEvent, modifiers: ModifiersState) -> bool {
+fn starts_answer_input(
+    event: &WindowEvent,
+    modifiers: ModifiersState,
+    card: &PracticeWindow,
+) -> bool {
     match event {
         WindowEvent::KeyboardInput {
             event,
@@ -15,18 +19,26 @@ fn starts_answer_input(event: &WindowEvent, modifiers: ModifiersState) -> bool {
                 && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("v"));
             let text = !modifiers.super_key()
                 && (!modifiers.control_key() || modifiers.alt_key())
-                && event
-                    .text
-                    .as_ref()
-                    .is_some_and(|text| text.chars().any(|character| !character.is_control()));
-            paste || text
+                && event.text.as_ref().is_some_and(|text| {
+                    // Space activates a formula button reached with Tab.
+                    // Leave the original key with that control.
+                    !(text.as_str() == " " && card.get_formula_control_focused())
+                        && text.chars().any(|character| !character.is_control())
+                });
+            // Slint drops fully clipped focus targets before dispatch. Reveal
+            // the same field and let it handle the original Enter as usual.
+            let enter = !event.repeat
+                && modifiers.is_empty()
+                && event.logical_key == Key::Named(NamedKey::Enter)
+                && card.get_focused_answer_clipped();
+            paste || text || enter
         }
         WindowEvent::Ime(Ime::Preedit(text, _) | Ime::Commit(text)) => !text.is_empty(),
         _ => false,
     }
 }
 
-fn is_card_shortcut(event: &WindowEvent, modifiers: ModifiersState) -> bool {
+fn is_card_shortcut(event: &WindowEvent, modifiers: ModifiersState, card: &PracticeWindow) -> bool {
     let WindowEvent::KeyboardInput {
         event,
         is_synthetic: false,
@@ -35,11 +47,17 @@ fn is_card_shortcut(event: &WindowEvent, modifiers: ModifiersState) -> bool {
     else {
         return false;
     };
-    event.state == ElementState::Pressed
-        && (matches!(
-            event.logical_key,
-            Key::Named(NamedKey::Escape | NamedKey::ContextMenu)
-        ) || (event.logical_key == Key::Named(NamedKey::F10) && modifiers.shift_key()))
+    if event.state != ElementState::Pressed {
+        return false;
+    }
+    match event.logical_key {
+        Key::Named(NamedKey::Escape | NamedKey::ContextMenu) => true,
+        Key::Named(NamedKey::F10) => modifiers.shift_key(),
+        Key::Named(NamedKey::PageUp | NamedKey::PageDown) => {
+            !event.repeat && modifiers.is_empty() && card.get_focused_answer_clipped()
+        }
+        _ => false,
+    }
 }
 
 impl App {
@@ -70,6 +88,7 @@ impl App {
                     .practice
                     .borrow()
                     .as_ref()
+                    .filter(|s| s.diagnostic_id == diagnostic_id)
                     .map(|s| s.window.get_question_image());
                 if let Some(image) = image {
                     app.preview_image(image);
@@ -79,10 +98,16 @@ impl App {
         let weak = Rc::downgrade(self);
         window.on_rasterize_formulas(move |scale| {
             if let Some(app) = weak.upgrade() {
-                if let Some(session) = app.practice.borrow().as_ref() {
-                    // This binding tracks asynchronous monitor DPI updates.
-                    formula_presentation::apply_practice(&session.window, &session.prepared, scale);
-                }
+                // A monitor change can arrive while the previous card is fading.
+                let Ok(active) = app.practice.try_borrow() else {
+                    return;
+                };
+                let Some(session) = active.as_ref().filter(|s| s.diagnostic_id == diagnostic_id)
+                else {
+                    return;
+                };
+                formula_presentation::apply_practice(&session.window, &session.prepared, scale);
+                drop(active);
                 app.refresh_answer_preview();
             }
         });
@@ -108,6 +133,21 @@ impl App {
             crate::window_repaint::prepare(window, event);
             if let WindowEvent::ModifiersChanged(state) = event {
                 modifiers.set(state.state());
+            }
+            // Slint also drops a clipped focus target before the next pointer
+            // event. Keep keyboard paging and Enter available after a wheel
+            // gesture without scrolling back to the answer on pointer motion.
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::Touch(_)
+            ) && let Some(card) = weak_window.upgrade()
+                && card.get_focused_answer_clipped()
+            {
+                card.invoke_prepare_card_shortcut();
             }
             if matches!(
                 event,
@@ -135,9 +175,9 @@ impl App {
                 }
                 // Reveal the existing TextInput before Slint handles the
                 // original key or composition event, including its first character.
-                if starts_answer_input(event, modifiers.get()) {
+                if starts_answer_input(event, modifiers.get(), &card) {
                     card.invoke_resume_answer_input();
-                } else if is_card_shortcut(event, modifiers.get()) {
+                } else if is_card_shortcut(event, modifiers.get(), &card) {
                     card.invoke_prepare_card_shortcut();
                 }
             }
@@ -250,38 +290,54 @@ impl App {
             }
             EventResult::Propagate
         });
-        let weak = Rc::downgrade(self);
+        // An outgoing card can still dispatch queued input during its fade-out.
+        let for_card = || {
+            let weak = Rc::downgrade(self);
+            move || {
+                weak.upgrade().filter(|app| {
+                    app.practice.try_borrow().is_ok_and(|active| {
+                        active
+                            .as_ref()
+                            .is_some_and(|session| session.diagnostic_id == diagnostic_id)
+                    })
+                })
+            }
+        };
+        let current = for_card();
         window.on_answer_edited(move |input| {
-            if let Some(app) = weak.upgrade() {
+            if let Some(app) = current() {
                 app.edit_answer_input(input.as_str());
             }
         });
-        self.bind_structured_math(window.global::<crate::MathInputState>());
+        self.bind_structured_math(
+            window.global::<crate::MathInputState>(),
+            Some(diagnostic_id),
+        );
         self.bind_practice_menu(window, diagnostic_id);
-        let weak = Rc::downgrade(self);
+        let current = for_card();
         window.on_answer_position_changed(move |input, anchor, caret| {
-            if let Some(app) = weak.upgrade()
+            if let Some(app) = current()
                 && let Some(session) = app.practice.borrow().as_ref()
                 && session.window.get_answer_text() == input
             {
                 sync_answer_position(session, anchor, caret, false);
             }
         });
-        let weak = Rc::downgrade(self);
+        let current = for_card();
         window.on_input_command(move |command| {
-            if let Some(app) = weak.upgrade() {
+            if let Some(app) = current() {
                 app.inline_answer_command(command.as_str());
             }
         });
-        let weak = Rc::downgrade(self);
+        let current = for_card();
         window.on_submit_answer(move |input| {
-            if let Some(app) = weak.upgrade() {
+            if let Some(app) = current() {
                 app.submit_answer(input.as_str());
             }
         });
-        let weak = Rc::downgrade(self);
+        let current = for_card();
         window.on_choose_answer(move |index| {
-            if let Some(app) = weak.upgrade() {
+            if let Some(app) = current() {
                 app.choose_answer(index);
             }
         });
@@ -362,12 +418,12 @@ impl App {
                             app.floating.keep_resized_position(window.window());
                             window.set_card_width(size.width as f32);
                             window.set_card_height(size.height as f32);
-                            let result = app.save_library_edit(|library| {
+                            let result = app.save_preferences(|library| {
                                 library.settings.practice_card_size = Some(size);
                                 Ok(())
                             });
                             if result.is_err() {
-                                app.report(result, "");
+                                app.report_error(result);
                             }
                         }
                         window.set_resizing(false);

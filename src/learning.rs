@@ -4,7 +4,7 @@
 
 use crate::fsrs6::{self, Memory};
 use crate::knowledge::{AnswerMode, AppResult, Card, Library};
-use crate::learning_store::LearningStore;
+use crate::learning_store::{LearningStore, LoadError};
 use crate::practice::{self, Question, QuestionKey};
 use crate::storage::Store;
 use crate::tr;
@@ -12,6 +12,8 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
+
+mod selection;
 
 const TIME_ADAPTER: &str = "elapsed_whole_days_v1";
 const MAX_REVIEWS: usize = 4096;
@@ -121,10 +123,20 @@ pub struct ReviewToken {
     origin: Origin,
 }
 
+/// Computed against the still-published question. A writer needs only the
+/// assessment and its learner, never the library or the user's answer text.
+pub(crate) struct Assessment {
+    token: ReviewToken,
+    progress: Progress,
+}
+
 impl ReviewToken {
     /// Keep the presentation time and sequence when the same card changes answer mode.
     pub fn with_mode(mut self, question: &Question, mode: AnswerMode) -> Option<Self> {
-        if self.key != question.key || self.fingerprint != fingerprint(&question.card, self.mode) {
+        if !question.card.supports(mode)
+            || self.key != question.key
+            || self.fingerprint != fingerprint(&question.card, self.mode)
+        {
             return None;
         }
         self.mode = mode;
@@ -133,21 +145,37 @@ impl ReviewToken {
     }
 }
 
-/// Lazily loads only on answering practice. Failed loads preserve the original
-/// file and fall back to uniform practice until restart; they never overwrite it.
+/// Only answering practice activates personal selection. No timer or background
+/// work is needed to retry an unavailable file.
 pub struct Learner {
     store: LearningStore,
-    state: Option<LearningState>,
-    load_failed: bool,
+    profile: Profile,
+    reconciliation: Reconciliation,
+    // A prior file or a durable cleanup receipt rules out first use, even
+    // while a dormant profile is unloaded or its file temporarily disappears.
+    history_expected: bool,
 }
 
-struct Candidate<'a> {
-    pack: &'a str,
-    card: &'a Card,
-    progress: Option<&'a Progress>,
-    content: String,
-    last_sequence: u64,
-    weight: f64,
+/// Standalone callers may pass a different library at every step. Only the
+/// session owns both sides and reconciles every content change before reuse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reconciliation {
+    OnUse,
+    OnCommit,
+}
+
+enum Profile {
+    Unloaded,
+    Retry {
+        since: i64,
+        delay: i64,
+    },
+    Protected,
+    Ready {
+        state: LearningState,
+        active: bool,
+        pending_cleanup: bool,
+    },
 }
 
 fn digest<T: Serialize>(content: &T) -> String {
@@ -210,12 +238,15 @@ fn valid_timestamp(at: i64) -> bool {
 }
 
 fn valid_key(key: &QuestionKey) -> bool {
-    [&key.pack_id, &key.card_id].iter().all(|s| {
-        !s.is_empty()
-            && s.len() <= 80
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    })
+    valid_identifier(&key.pack_id) && valid_identifier(&key.card_id)
+}
+
+fn valid_identifier(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -223,6 +254,14 @@ fn valid_digest(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl CardProgress {
+    fn progress(&self, card: &Card, mode: AnswerMode) -> Option<&Progress> {
+        self.modes[mode.index() as usize]
+            .as_ref()
+            .filter(|p| p.fingerprint == fingerprint(card, mode))
+    }
 }
 
 impl LearningState {
@@ -234,19 +273,19 @@ impl LearningState {
             || self.time_adapter != TIME_ADAPTER
             || self.presentations == u64::MAX
             || self.packs.len() > 64
-            || self.packs.values().map(BTreeMap::len).sum::<usize>() > 20_000
+            || self.packs.values().map(BTreeMap::len).sum::<usize>()
+                > crate::knowledge::MAX_LIBRARY_CARDS
             || self.recent.len() > RECENT_WINDOW
             || self.reviews.len() > MAX_REVIEWS
         {
             return Err(invalid());
         }
         for (pack_id, cards) in &self.packs {
+            if !cards.is_empty() && !valid_identifier(pack_id) {
+                return Err(invalid());
+            }
             for (card_id, card) in cards {
-                let key = QuestionKey {
-                    pack_id: pack_id.clone(),
-                    card_id: card_id.clone(),
-                };
-                if !valid_key(&key) {
+                if !valid_identifier(card_id) {
                     return Err(invalid());
                 }
                 for progress in card.modes.iter().flatten() {
@@ -263,7 +302,9 @@ impl LearningState {
                     }
                 }
                 if let Some(shown) = &card.last_shown
-                    && (shown.key != key || !self.valid_presentation(shown))
+                    && (shown.key.pack_id != *pack_id
+                        || shown.key.card_id != *card_id
+                        || !self.valid_presentation(shown))
                 {
                     return Err(invalid());
                 }
@@ -304,37 +345,41 @@ impl LearningState {
     }
 
     fn progress(&self, key: &QuestionKey, card: &Card, mode: AnswerMode) -> Option<&Progress> {
-        self.card(key)?.modes[mode.index() as usize]
-            .as_ref()
-            .filter(|p| p.fingerprint == fingerprint(card, mode))
+        self.card(key)?.progress(card, mode)
     }
 
-    fn reconcile(&mut self, library: &Library) {
-        let all: BTreeMap<_, _> = library
+    /// Prune in place. Report even changes that leave the same number of
+    /// cards, such as invalidating a single mode after an answer edit.
+    fn reconcile(&mut self, library: &Library) -> bool {
+        if self.packs.is_empty() && self.recent.is_empty() && self.reviews.is_empty() {
+            return false;
+        }
+        let all: BTreeMap<_, BTreeMap<_, _>> = library
             .packs
             .iter()
-            .flat_map(|p| {
-                p.cards
+            .map(|pack| {
+                let cards = pack
+                    .cards
                     .iter()
-                    .filter_map(move |c| c.id.as_deref().map(|id| ((p.id.as_str(), id), c)))
+                    .filter_map(|card| card.id.as_deref().map(|id| (id, card)))
+                    .collect();
+                (pack.id.as_str(), cards)
             })
             .collect();
         let lookup = |key: &QuestionKey| {
-            all.get(&(key.pack_id.as_str(), key.card_id.as_str()))
+            all.get(key.pack_id.as_str())?
+                .get(key.card_id.as_str())
                 .copied()
         };
+        let mut changed = false;
         self.packs.retain(|pack_id, cards| {
-            let Some(pack) = library.packs.iter().find(|p| &p.id == pack_id) else {
+            let Some(content) = all.get(pack_id.as_str()) else {
+                changed = true;
                 return false;
             };
-            // One lookup per pack rather than a quadratic scan of large packs.
-            let content: BTreeMap<_, _> = pack
-                .cards
-                .iter()
-                .filter_map(|c| c.id.as_ref().map(|id| (id, c)))
-                .collect();
             cards.retain(|card_id, progress| {
-                let Some(card) = content.get(card_id) else {
+                let Some(card) = content.get(card_id.as_str()) else {
+                    changed = true;
                     return false;
                 };
                 for mode in AnswerMode::ALL {
@@ -344,6 +389,7 @@ impl LearningState {
                         .is_some_and(|p| p.fingerprint != fingerprint(card, mode))
                     {
                         *item = None;
+                        changed = true;
                     }
                 }
                 if progress
@@ -352,14 +398,18 @@ impl LearningState {
                     .is_some_and(|p| p.content != content_stamp(card))
                 {
                     progress.last_shown = None;
+                    changed = true;
                 }
                 true
             });
+            changed |= cards.is_empty();
             !cards.is_empty()
         });
+        let history_len = self.recent.len() + self.reviews.len();
         self.recent
             .retain(|p| lookup(&p.key).is_some_and(|c| p.content == content_stamp(c)));
         self.reviews.retain(|r| lookup(&r.key).is_some());
+        changed || history_len != self.recent.len() + self.reviews.len()
     }
 
     pub fn pack_summary(&self, library: &Library, pack_id: &str, now: i64) -> PackSummary {
@@ -371,9 +421,17 @@ impl LearningState {
             .filter(|(p, _)| p.id == pack_id)
         {
             summary.participating += 1;
-            let key = key(&pack.id, card);
-            let mode = library.card_answer_mode(&key.pack_id, &key.card_id);
-            if let Some(progress) = self.progress(&key, card, mode) {
+            let id = card
+                .id
+                .as_deref()
+                .expect("participating cards have identifiers");
+            let mode = library.card_answer_mode(&pack.id, id);
+            if let Some(progress) = self
+                .packs
+                .get(&pack.id)
+                .and_then(|cards| cards.get(id))
+                .and_then(|state| state.progress(card, mode))
+            {
                 let f = f64::from(progress.memory.stability).ln_1p();
                 summary.assessed += 1;
                 familiarity += f;
@@ -394,132 +452,44 @@ impl LearningState {
         }
         summary
     }
-
-    fn select(
-        &self,
-        library: &Library,
-        previous: Option<&QuestionKey>,
-        now: i64,
-        rng: &mut impl Rng,
-    ) -> Option<Question> {
-        let mut candidates: Vec<_> = library
-            .participating_cards()
-            .map(|(pack, card)| {
-                let key = key(&pack.id, card);
-                let mode = library.card_answer_mode(&key.pack_id, &key.card_id);
-                let progress = self.progress(&key, card, mode);
-                let content = content_stamp(card);
-                let last_sequence = self
-                    .card(&key)
-                    .and_then(|p| p.last_shown.as_ref())
-                    .filter(|s| s.content == content)
-                    .map_or(0, |s| s.sequence);
-                let weight = progress.map_or(1.0, |p| {
-                    let days = now.saturating_sub(p.last_review_at).max(0) as f64 / 86400.0;
-                    WEIGHT_FLOOR
-                        + (days / fsrs6::interval_days(p.memory)).min(URGENCY_CAP)
-                        + if p.correct { 0.0 } else { FAILURE_BONUS }
-                });
-                Candidate {
-                    pack: &pack.id,
-                    card,
-                    progress,
-                    content,
-                    last_sequence,
-                    weight,
-                }
-            })
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        // Complete one valid answer in each participating card's selected mode
-        // before weighted review. Merely showing a card does not assess it.
-        let unanswered = candidates.iter().any(|c| c.progress.is_none());
-        if unanswered {
-            candidates.retain(|c| c.progress.is_none());
-        }
-        let next = self.presentations.saturating_add(1);
-        let previous_differs = |c: &Candidate<'_>| {
-            previous.is_none_or(|p| {
-                p.pack_id != c.pack || Some(p.card_id.as_str()) != c.card.id.as_deref()
-            })
-        };
-        if candidates.iter().any(previous_differs) {
-            candidates.retain(previous_differs);
-        }
-        // Failed items wait for two intervening cards and occur at most twice
-        // in the last eight presentations where other candidates permit it.
-        let safe = |c: &Candidate<'_>| {
-            c.progress.is_none_or(|p| p.correct)
-                || (next.saturating_sub(c.last_sequence) >= 3
-                    && self
-                        .recent
-                        .iter()
-                        .filter(|p| {
-                            p.key.pack_id == c.pack
-                                && Some(p.key.card_id.as_str()) == c.card.id.as_deref()
-                                && p.content == c.content
-                        })
-                        .count()
-                        < 2)
-        };
-        if candidates.iter().any(safe) {
-            candidates.retain(safe);
-        }
-        // Rotate unanswered cards so dismissing one cannot hide other new
-        // items. After the first pass, keep periodic oldest-item maintenance.
-        // Ties use the same summed pack selection, without domain quotas.
-        if unanswered || next.is_multiple_of(COVERAGE_EVERY) {
-            let oldest = candidates.iter().map(|c| c.last_sequence).min().unwrap();
-            candidates.retain(|c| c.last_sequence == oldest);
-            for c in &mut candidates {
-                c.weight = 1.0;
-            }
-        }
-        let mut packs = BTreeMap::<&str, f64>::new();
-        for c in &candidates {
-            *packs.entry(c.pack).or_default() += c.weight;
-        }
-        let total: f64 = packs.values().sum();
-        let mut roll = rng.random_range(0.0..total);
-        let mut chosen_pack = *packs.last_key_value().unwrap().0;
-        for (&pack, &weight) in &packs {
-            if roll < weight {
-                chosen_pack = pack;
-                break;
-            }
-            roll -= weight;
-        }
-        let mut roll = rng.random_range(0.0..packs[chosen_pack]);
-        let mut chosen = None;
-        for c in candidates.iter().filter(|c| c.pack == chosen_pack) {
-            chosen = Some(c);
-            if roll < c.weight {
-                break;
-            }
-            roll -= c.weight;
-        }
-        let chosen = chosen?;
-        Some(Question {
-            key: key(chosen.pack, chosen.card),
-            card: chosen.card.clone(),
-        })
-    }
 }
 
 impl Learner {
+    fn state(&self) -> Option<&LearningState> {
+        match &self.profile {
+            Profile::Ready {
+                state,
+                active: true,
+                ..
+            } => Some(state),
+            _ => None,
+        }
+    }
+
     /// Diagnostic status; querying it does not initialize the personal profile.
     pub fn is_loaded(&self) -> bool {
-        self.state.is_some()
+        self.state().is_some()
     }
 
     pub fn new(store: &Store) -> Self {
         Self {
             store: LearningStore::new(store),
-            state: None,
-            load_failed: false,
+            profile: Profile::Unloaded,
+            reconciliation: Reconciliation::OnUse,
+            history_expected: false,
         }
+    }
+
+    pub(crate) fn for_session(store: &Store) -> Self {
+        Self {
+            reconciliation: Reconciliation::OnCommit,
+            ..Self::new(store)
+        }
+    }
+
+    pub(crate) fn protect_history(&mut self) {
+        self.profile = Profile::Protected;
+        self.history_expected = true;
     }
 
     pub fn choose(
@@ -529,26 +499,48 @@ impl Learner {
         now: i64,
         rng: &mut impl Rng,
     ) -> AppResult<Option<Question>> {
-        if self.load_failed {
-            return Ok(practice::select_question(library, previous, rng));
-        }
-        if self.state.is_none() {
-            match self.store.load() {
-                Ok(mut state) => {
-                    state.reconcile(library);
-                    self.state = Some(state);
-                }
-                Err(error) => {
-                    self.load_failed = true;
-                    return Err(error);
-                }
+        self.prepare_profile(library, now)?;
+        Ok(match self.state() {
+            Some(state) => state.select(library, previous, now, rng),
+            None => practice::select_question(library, previous, rng),
+        })
+    }
+
+    fn load_history(&mut self) -> Result<LearningState, LoadError> {
+        let loaded = self.store.load_checked(!self.history_expected);
+        self.history_expected = !matches!(loaded, Ok(None));
+        loaded.map(Option::unwrap_or_default)
+    }
+
+    fn prepare_profile(&mut self, library: &Library, now: i64) -> AppResult<()> {
+        let delay = match &mut self.profile {
+            Profile::Ready { active, .. } => {
+                *active = true;
+                return Ok(());
             }
-        }
-        Ok(self
-            .state
-            .as_ref()
-            .unwrap()
-            .select(library, previous, now, rng))
+            Profile::Protected => return Ok(()),
+            Profile::Unloaded => 0,
+            Profile::Retry { since, delay } => {
+                if (0..*delay).contains(&now.saturating_sub(*since)) {
+                    return Ok(());
+                }
+                (*delay * 2).clamp(1, 60)
+            }
+        };
+        let mut state = self.load_history().map_err(|error| {
+            self.profile = match &error {
+                LoadError::Unavailable(_) => Profile::Retry { since: now, delay },
+                LoadError::Invalid(_) => Profile::Protected,
+            };
+            error.message()
+        })?;
+        let pending_cleanup = state.reconcile(library);
+        self.profile = Profile::Ready {
+            state,
+            active: true,
+            pending_cleanup,
+        };
+        Ok(())
     }
 
     /// Presentation cadence is in-memory until a valid answer is committed.
@@ -563,8 +555,18 @@ impl Learner {
         if !valid_timestamp(now) {
             return None;
         }
-        let state = self.state.as_mut()?;
-        let sequence = state.presentations.checked_add(1)?;
+        let Profile::Ready {
+            state,
+            active: true,
+            ..
+        } = &mut self.profile
+        else {
+            return None;
+        };
+        let sequence = state
+            .presentations
+            .checked_add(1)
+            .filter(|&n| n < u64::MAX)?;
         let shown = Presentation {
             key: question.key.clone(),
             content: content_stamp(&question.card),
@@ -600,30 +602,160 @@ impl Learner {
         correct: bool,
         now: i64,
     ) -> AppResult<bool> {
-        let Some(state) = &self.state else {
+        let Some(assessment) = self.assess_answer(library, token, correct, now)? else {
             return Ok(false);
         };
-        if token.sequence != state.presentations {
+        self.record_answer(assessment)
+    }
+
+    #[cfg(test)]
+    fn answer_with(
+        &mut self,
+        library: &Library,
+        token: &ReviewToken,
+        correct: bool,
+        now: i64,
+        save: impl FnOnce(&LearningStore, &LearningState) -> AppResult<()>,
+    ) -> AppResult<bool> {
+        let Some(assessment) = self.assess_answer(library, token, correct, now)? else {
             return Ok(false);
+        };
+        self.record_with(assessment, save)
+    }
+
+    pub(crate) fn assess_answer(
+        &mut self,
+        library: &Library,
+        token: &ReviewToken,
+        correct: bool,
+        now: i64,
+    ) -> AppResult<Option<Assessment>> {
+        let Profile::Ready {
+            state,
+            active: true,
+            pending_cleanup,
+        } = &mut self.profile
+        else {
+            return Ok(None);
+        };
+        let Some(progress) = state.assess(library, token, correct, now)? else {
+            return Ok(None);
+        };
+        if self.reconciliation == Reconciliation::OnUse {
+            *pending_cleanup |= state.reconcile(library);
         }
-        let Some(card) = library
-            .packs
-            .iter()
-            .find(|p| p.id == token.key.pack_id)
-            .and_then(|p| {
-                p.cards
-                    .iter()
-                    .find(|c| c.id.as_deref() == Some(&token.key.card_id))
-            })
+        Ok(Some(Assessment {
+            token: token.clone(),
+            progress,
+        }))
+    }
+
+    pub(crate) fn large_history(&self) -> bool {
+        // Count touched cards and log entries, not imported questions. A
+        // new profile with many packs still has a tiny first write.
+        self.state().is_some_and(|state| {
+            state.reviews.len() + state.packs.values().map(BTreeMap::len).sum::<usize>() >= 1024
+        })
+    }
+
+    pub(crate) fn record_answer(&mut self, assessment: Assessment) -> AppResult<bool> {
+        let existing = self.history_expected;
+        let written = self.record_with(assessment, |store, state| {
+            store.save_checked(state, existing)
+        })?;
+        self.history_expected |= written;
+        Ok(written)
+    }
+
+    fn record_with(
+        &mut self,
+        assessment: Assessment,
+        save: impl FnOnce(&LearningStore, &LearningState) -> AppResult<()>,
+    ) -> AppResult<bool> {
+        let Profile::Ready {
+            state,
+            pending_cleanup,
+            ..
+        } = &mut self.profile
         else {
             return Ok(false);
         };
-        if fingerprint(card, token.mode) != token.fingerprint {
+        let token = &assessment.token;
+        let progress = assessment.progress;
+        let now = progress.last_review_at;
+        let correct = progress.correct;
+        let Some(slot) = state.mode_mut(token) else {
+            // The presented card was removed, possibly followed by reimport.
             return Ok(false);
+        };
+        // Only this mode and the two ends of the review log change on an
+        // answer. Keep those values for rollback instead of cloning all cards.
+        let previous = slot.replace(progress);
+        let expired = if state.reviews.len() == MAX_REVIEWS {
+            state.reviews.pop_front()
+        } else {
+            None
+        };
+        state.reviews.push_back(Review {
+            key: token.key.clone(),
+            mode: token.mode,
+            fingerprint: token.fingerprint.clone(),
+            at: now,
+            sequence: token.sequence,
+            correct,
+            origin: token.origin,
+        });
+        if let Err(error) = save(&self.store, state) {
+            *state
+                .mode_mut(token)
+                .expect("saving cannot remove the reviewed card") = previous;
+            state.reviews.pop_back();
+            if let Some(review) = expired {
+                state.reviews.push_front(review);
+            }
+            return Err(error);
         }
-        let previous = state.progress(&token.key, card, token.mode);
+        *pending_cleanup = false;
+        Ok(true)
+    }
+}
+
+impl LearningState {
+    fn mode_mut(&mut self, token: &ReviewToken) -> Option<&mut Option<Progress>> {
+        let card = self
+            .packs
+            .get_mut(&token.key.pack_id)?
+            .get_mut(&token.key.card_id)?;
+        Some(&mut card.modes[token.mode.index() as usize])
+    }
+
+    fn assess(
+        &self,
+        library: &Library,
+        token: &ReviewToken,
+        correct: bool,
+        now: i64,
+    ) -> AppResult<Option<Progress>> {
+        if token.sequence != self.presentations
+            || self.recent.back().is_none_or(|shown| {
+                shown.sequence != token.sequence || shown.key != token.key || shown.at != token.at
+            })
+            || self
+                .reviews
+                .back()
+                .is_some_and(|review| review.sequence >= token.sequence)
+        {
+            return Ok(None);
+        }
+        let Some(card) = token.key.resolve(library) else {
+            return Ok(None);
+        };
+        if fingerprint(card, token.mode) != token.fingerprint {
+            return Ok(None);
+        }
+        let previous = self.progress(&token.key, card, token.mode);
         if previous.is_some_and(|p| p.last_review_sequence >= token.sequence) {
-            return Ok(false);
+            return Ok(None);
         }
         if !valid_timestamp(now)
             || now < token.at
@@ -649,51 +781,73 @@ impl Learner {
                 .map_or(0, |p| p.delayed_reviews)
                 .saturating_add(u32::from(days > 0)),
         };
-        let mut candidate = state.clone();
-        candidate.reconcile(library);
-        candidate
-            .packs
-            .entry(token.key.pack_id.clone())
-            .or_default()
-            .entry(token.key.card_id.clone())
-            .or_default()
-            .modes[token.mode.index() as usize] = Some(progress);
-        candidate.reviews.push_back(Review {
-            key: token.key.clone(),
-            mode: token.mode,
-            fingerprint: token.fingerprint.clone(),
-            at: now,
-            sequence: token.sequence,
-            correct,
-            origin: token.origin,
-        });
-        if candidate.reviews.len() > MAX_REVIEWS {
-            candidate.reviews.pop_front();
-        }
-        self.store.save(&candidate)?;
-        self.state = Some(candidate);
-        Ok(true)
+        Ok(Some(progress))
+    }
+}
+
+impl Learner {
+    pub(crate) fn may_have_history(&self) -> bool {
+        self.history_expected || !matches!(self.store.path().try_exists(), Ok(false))
     }
 
-    /// Only an already loaded answer profile can be reconciled. Content remains
-    /// authoritative even if cleanup fails, because every read checks its digest.
+    pub(crate) fn reconcile_pending(&mut self, library: &Library) -> AppResult<()> {
+        self.history_expected = true;
+        self.reconcile_removal(library)
+    }
+
+    /// Ordinary settings changes and display-only practice never load history.
+    /// The library is already committed. Keep its cleanup in memory even on
+    /// write failure so answering cannot restore records for deleted cards.
     pub fn reconcile(&mut self, library: &Library) -> AppResult<()> {
-        let Some(state) = &self.state else {
+        let Profile::Ready {
+            state,
+            active,
+            pending_cleanup,
+        } = &mut self.profile
+        else {
             return Ok(());
         };
-        let mut candidate = state.clone();
-        candidate.reconcile(library);
-        if candidate != *state {
-            if self.store.exists() {
-                self.store.save(&candidate)?;
+        *pending_cleanup |= state.reconcile(library);
+        // A first presentation alone never creates a file. Once a history
+        // exists, even a no-op cleanup must not retire a missing file's receipt.
+        if self.history_expected {
+            if *pending_cleanup {
+                self.store.save_checked(state, true)?;
+            } else {
+                self.store.existing_metadata()?;
             }
-            self.state = Some(candidate);
+        }
+        *pending_cleanup = false;
+        if !*active {
+            self.profile = Profile::Unloaded;
         }
         Ok(())
     }
 
+    /// A committed deletion or pack replacement must also prune a dormant
+    /// profile. Keep it dormant, including while a failed write awaits retry.
+    pub fn reconcile_removal(&mut self, library: &Library) -> AppResult<()> {
+        match self.profile {
+            Profile::Ready { .. } => return self.reconcile(library),
+            Profile::Protected => return Err(tr!("练习记录格式无效，请保留原文件。").into()),
+            _ => {}
+        }
+        let state = self.load_history().map_err(|error| {
+            if matches!(error, LoadError::Unavailable(_)) {
+                self.profile = Profile::Retry { since: 0, delay: 0 };
+            }
+            error.message()
+        })?;
+        self.profile = Profile::Ready {
+            state,
+            active: false,
+            pending_cleanup: false,
+        };
+        self.reconcile(library)
+    }
+
     pub fn pack_summary(&self, library: &Library, pack_id: &str, now: i64) -> PackSummary {
-        self.state.as_ref().map_or_else(PackSummary::default, |s| {
+        self.state().map_or_else(PackSummary::default, |s| {
             s.pack_summary(library, pack_id, now)
         })
     }
@@ -1035,6 +1189,237 @@ mod tests {
     }
 
     #[test]
+    fn committed_removal_prunes_history_before_identical_reimport_even_when_dormant() {
+        for warm in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path().into()).unwrap();
+            let mut library = library(&[1, 1]);
+            let pack = library.packs[0].clone();
+            let path = directory.path().join("learning_state.json");
+            let mut learner = Learner::new(&store);
+            learner.reconcile_removal(&library).unwrap();
+            assert!(!learner.is_loaded());
+            assert!(!path.exists());
+            let mut first = loaded(&store, &library);
+            review(&mut first, &library, 0, AnswerMode::Input, true, NOW);
+            drop(first);
+            if warm {
+                learner = loaded(&store, &library);
+            }
+            library.delete_pack(&pack.id).unwrap();
+            learner.reconcile_removal(&library).unwrap();
+            assert_eq!(learner.is_loaded(), warm);
+            library.import(pack, false).unwrap();
+            library.set_pack_enabled("pack_0", true).unwrap();
+            let summary = loaded(&store, &library).pack_summary(&library, "pack_0", NOW);
+            assert_eq!(summary.participating, 1);
+            assert_eq!(summary.assessed, 0);
+        }
+    }
+
+    #[test]
+    fn deletion_invalidates_a_pending_answer_even_after_reimport() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let lib = library(&[2]);
+        let mut learner = loaded(&store, &lib);
+        let token = learner
+            .presented(&question(&lib, 0), AnswerMode::Input, NOW, Origin::Manual)
+            .unwrap();
+        let mut deleted = lib.clone();
+        deleted.delete_card("pack_0", "q0").unwrap();
+        learner.reconcile_removal(&deleted).unwrap();
+        assert!(!learner.answer(&lib, &token, true, NOW + 1).unwrap());
+        assert!(!directory.path().join("learning_state.json").exists());
+    }
+
+    #[test]
+    fn unavailable_history_during_removal_must_recover_before_practice_can_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let lib = library(&[1]);
+        let path = directory.path().join("learning_state.json");
+        let mut learner = Learner::new(&store);
+        std::fs::create_dir(&path).unwrap();
+        assert!(learner.reconcile_removal(&lib).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(learner.reconcile_removal(&lib).is_err());
+        let mut rng = StdRng::seed_from_u64(12);
+        let (question, _) = learner
+            .choose_available(&lib, None, NOW, &mut rng, |_| Ok(()))
+            .unwrap();
+        assert!(!learner.is_loaded());
+        assert!(
+            learner
+                .presented(&question, AnswerMode::Input, NOW, Origin::Manual)
+                .is_none()
+        );
+        assert!(!path.exists());
+        LearningStore::new(&store)
+            .save(&LearningState::default())
+            .unwrap();
+        learner.reconcile_removal(&lib).unwrap();
+        assert!(!learner.is_loaded());
+        learner
+            .choose_available(&lib, None, NOW + 1, &mut rng, |_| Ok(()))
+            .unwrap();
+        assert!(learner.is_loaded());
+    }
+
+    #[test]
+    fn initial_selection_keeps_pruning_pending_until_an_explicit_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let mut lib = library(&[2]);
+        let mut first = loaded(&store, &lib);
+        review(&mut first, &lib, 0, AnswerMode::Input, true, NOW);
+        let path = directory.path().join("learning_state.json");
+        let before = std::fs::read(&path).unwrap();
+        let original = lib.clone();
+        lib.delete_card("pack_0", "q0").unwrap();
+        let mut restart = loaded(&store, &lib);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        restart.reconcile_removal(&lib).unwrap();
+        restart.reconcile_removal(&lib).unwrap();
+        assert_eq!(
+            loaded(&store, &original)
+                .pack_summary(&original, "pack_0", NOW)
+                .assessed,
+            0
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_cleanup_cannot_resurrect_removed_progress_on_retry_or_answer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for warm in [true, false] {
+            for retry in [true, false] {
+                let directory = tempfile::tempdir().unwrap();
+                let store = Store::open(directory.path().into()).unwrap();
+                let mut lib = library(&[2]);
+                let mut learner = loaded(&store, &lib);
+                review(&mut learner, &lib, 0, AnswerMode::Input, true, NOW);
+                if !warm {
+                    learner = Learner::new(&store);
+                }
+                let original = lib.clone();
+                lib.delete_card("pack_0", "q0").unwrap();
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(directory.path().join("learning_state.json"))
+                    .unwrap();
+                assert!(learner.reconcile_removal(&lib).is_err());
+                assert_eq!(learner.is_loaded(), warm);
+                drop(lock);
+                if retry {
+                    learner.reconcile_removal(&lib).unwrap();
+                    assert_eq!(learner.is_loaded(), warm);
+                } else {
+                    learner
+                        .choose(&original, None, NOW + 1, &mut StdRng::seed_from_u64(4))
+                        .unwrap();
+                    review(&mut learner, &original, 1, AnswerMode::Input, true, NOW + 1);
+                }
+                let restart = loaded(&store, &original);
+                assert!(
+                    restart
+                        .state()
+                        .unwrap()
+                        .card(&question(&original, 0).key)
+                        .is_none()
+                );
+                assert_eq!(
+                    restart.pack_summary(&original, "pack_0", NOW + 1).assessed,
+                    usize::from(!retry)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transient_read_failure_recovers_without_losing_or_replaying_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let library = library(&[1]);
+        let path = directory.path().join("learning_state.json");
+        let mut first = loaded(&store, &library);
+        review(&mut first, &library, 0, AnswerMode::Input, true, NOW);
+        drop(first);
+        let saved = std::fs::read(&path).unwrap();
+        let mut learner = Learner::new(&store);
+        let mut rng = StdRng::seed_from_u64(11);
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&path, directory.path().join("held")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        assert!(learner.choose(&library, None, NOW, &mut rng).is_err());
+        assert!(!learner.is_loaded());
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(directory.path().join("held"), &path).unwrap();
+        }
+        learner.choose(&library, None, NOW + 1, &mut rng).unwrap();
+        assert_eq!(
+            learner
+                .pack_summary(&library, "pack_0", NOW)
+                .effective_reviews,
+            1
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        review(&mut learner, &library, 0, AnswerMode::Input, false, NOW + 2);
+        assert_eq!(
+            loaded(&store, &library)
+                .pack_summary(&library, "pack_0", NOW + 2)
+                .effective_reviews,
+            2
+        );
+    }
+
+    #[test]
+    fn retries_preserve_the_profile_if_the_file_disappears_during_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let library = library(&[1]);
+        let path = directory.path().join("learning_state.json");
+        let mut learner = Learner::new(&store);
+        let mut rng = StdRng::seed_from_u64(7);
+        std::fs::create_dir(&path).unwrap();
+        assert!(learner.choose(&library, None, NOW, &mut rng).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(learner.choose(&library, None, NOW + 1, &mut rng).is_err());
+        let q = learner
+            .choose(&library, None, NOW + 1, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert!(
+            learner
+                .presented(&q, AnswerMode::Input, NOW + 1, Origin::Manual)
+                .is_none()
+        );
+        assert!(!path.exists());
+        LearningStore::new(&store)
+            .save(&LearningState::default())
+            .unwrap();
+        learner.choose(&library, None, NOW + 2, &mut rng).unwrap();
+        assert!(learner.is_loaded());
+    }
+
+    #[test]
     fn corrupt_or_future_profiles_are_preserved_and_fallback_is_usable() {
         for bytes in [
             b"not json".as_slice(),
@@ -1047,9 +1432,12 @@ mod tests {
             let library = library(&[2]);
             let mut learner = Learner::new(&store);
             let mut rng = StdRng::seed_from_u64(3);
+            learner.reconcile(&library).unwrap();
+            assert!(!learner.is_loaded());
+            assert!(learner.reconcile_removal(&library).is_err());
             assert!(learner.choose(&library, None, NOW, &mut rng).is_err());
             let selected = learner
-                .choose(&library, None, NOW, &mut rng)
+                .choose(&library, None, NOW + 86400, &mut rng)
                 .unwrap()
                 .unwrap();
             assert!(
@@ -1087,6 +1475,51 @@ mod tests {
                 .effective_reviews,
             1
         );
+    }
+
+    #[test]
+    fn failed_answer_restores_existing_progress_and_both_ends_of_a_full_review_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let lib = library(&[1]);
+        let mut learner = loaded(&store, &lib);
+        review(&mut learner, &lib, 0, AnswerMode::Input, true, NOW);
+        let Profile::Ready { state, .. } = &mut learner.profile else {
+            unreachable!()
+        };
+        let first = state.reviews[0].clone();
+        for sequence in 2..=MAX_REVIEWS as u64 {
+            state.reviews.push_back(Review {
+                sequence,
+                ..first.clone()
+            });
+        }
+        state.presentations = MAX_REVIEWS as u64;
+        let token = learner
+            .presented(
+                &question(&lib, 0),
+                AnswerMode::Input,
+                NOW + 10,
+                Origin::Reminder,
+            )
+            .unwrap();
+        let before = learner.state().unwrap().clone();
+        assert!(
+            learner
+                .answer_with(&lib, &token, false, NOW + 10, |_, candidate| {
+                    candidate.validate().unwrap();
+                    assert_eq!(candidate.reviews.front().unwrap().sequence, 2);
+                    assert_eq!(
+                        candidate.reviews.back().unwrap().sequence,
+                        MAX_REVIEWS as u64 + 1
+                    );
+                    Err("save failed".into())
+                })
+                .is_err()
+        );
+        assert_eq!(learner.state().unwrap(), &before);
+        assert!(learner.answer(&lib, &token, false, NOW + 10).unwrap());
+        assert!(!learner.answer(&lib, &token, false, NOW + 10).unwrap());
     }
 
     #[test]
@@ -1154,6 +1587,51 @@ mod tests {
         let after_day = learner.pack_summary(&library, "pack_0", before_midnight + 120 + 86400);
         assert!(after_day.familiarity > initial.familiarity);
         assert_eq!(after_day.delayed_reviews, 1);
+    }
+
+    #[test]
+    fn seeded_selection_preserves_first_pass_weighting_and_coverage_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        let mut lib = library(&[3, 4]);
+        let mut learner = loaded(&store, &lib);
+        let mut rng = StdRng::seed_from_u64(327);
+        let mut previous = None;
+        let mut sequence = vec![];
+        for i in 0..36 {
+            if i == 16 {
+                lib.packs[0].cards[1].answer.push('!');
+            }
+            if i == 25 {
+                lib.set_card_enabled("pack_1", "q2", false).unwrap();
+            }
+            let now = NOW + i * 10800;
+            let question = learner
+                .choose_available(&lib, previous.as_ref(), now, &mut rng, |_| Ok(()))
+                .unwrap()
+                .0;
+            let token = learner
+                .presented(&question, AnswerMode::Input, now, Origin::Manual)
+                .unwrap();
+            if i % 5 != 0 {
+                assert!(
+                    learner
+                        .answer_with(&lib, &token, i % 3 != 0, now, |_, _| Ok(()))
+                        .unwrap()
+                );
+            }
+            sequence.push(format!(
+                "{}{}",
+                &question.key.pack_id[5..],
+                &question.key.card_id[1..]
+            ));
+            previous = Some(question.key);
+        }
+        // Sampled with the V1 selector before the candidate preparation split.
+        assert_eq!(
+            sequence.join(" "),
+            "10 13 00 02 11 12 01 10 12 13 02 01 13 02 00 01 01 13 11 10 02 11 10 13 12 11 01 13 11 00 02 13 02 13 10 11"
+        );
     }
 
     #[test]
@@ -1226,8 +1704,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     learner
-                        .state
-                        .as_ref()
+                        .state()
                         .unwrap()
                         .progress(&chosen.key, &chosen.card, AnswerMode::Input)
                         .is_none(),
@@ -1322,8 +1799,7 @@ mod tests {
                 .unwrap();
             assert!(
                 learner
-                    .state
-                    .as_ref()
+                    .state()
                     .unwrap()
                     .progress(&chosen.key, &chosen.card, AnswerMode::Input)
                     .is_some()
@@ -1421,6 +1897,61 @@ mod tests {
             .unwrap();
         assert_eq!(enabled_pack.key.pack_id, "pack_1");
         assert_eq!(learner.pack_summary(&library, "pack_0", NOW).assessed, 3);
+    }
+
+    #[test]
+    fn small_pool_failures_gain_revisits_without_hiding_other_cards() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().into()).unwrap();
+        for size in [1, 2, 3, 4, 5, 10, 50] {
+            let library = library(&[size]);
+            let mut totals = [0; 3];
+            for seed in [1, 11, 37, 123] {
+                for (failures, total) in totals.iter_mut().enumerate() {
+                    let mut rng = StdRng::seed_from_u64(seed);
+                    let mut learner = loaded(&store, &library);
+                    let mut previous = None;
+                    let mut visits = vec![0; size];
+                    let mut last = vec![0; size];
+                    for i in 0..size + 360 {
+                        let now = NOW + i as i64 * 1800;
+                        let q = learner
+                            .choose(&library, previous.as_ref(), now, &mut rng)
+                            .unwrap()
+                            .unwrap();
+                        if size > 1 {
+                            assert_ne!(previous.as_ref(), Some(&q.key));
+                        }
+                        let k: usize = q.key.card_id[1..].parse().unwrap();
+                        let token = learner
+                            .presented(&q, AnswerMode::Input, now, Origin::Reminder)
+                            .unwrap();
+                        // Exercise the same memory updates without writing
+                        // thousands of intermediate profiles to disk.
+                        assert!(
+                            learner
+                                .answer_with(&library, &token, k >= failures, now, |_, _| Ok(()))
+                                .unwrap()
+                        );
+                        if i >= size {
+                            visits[k] += 1;
+                            assert!(i - last[k] <= size * COVERAGE_EVERY as usize + RECENT_WINDOW);
+                        }
+                        last[k] = i;
+                        previous = Some(q.key);
+                    }
+                    assert!(visits.iter().all(|n| *n > 0));
+                    *total += visits[0];
+                }
+            }
+            let [all_correct, one_failed, two_failed] = totals;
+            if size <= 2 {
+                assert_eq!(all_correct, one_failed);
+            } else {
+                assert!(one_failed > all_correct, "pool {size}: {totals:?}");
+                assert!(two_failed > all_correct, "pool {size}: {totals:?}");
+            }
+        }
     }
 
     #[test]
@@ -1550,12 +2081,39 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(persistence.load().unwrap().packs.len(), 10);
         let load_ms = start.elapsed().as_secs_f64() * 1000.0;
+        drop(state);
+        let session =
+            crate::library_session::LibrarySession::new(std::sync::Arc::new(store), library);
+        let mut rng = StdRng::seed_from_u64(2);
+        let mut samples = Vec::new();
+        for i in 0..10 {
+            let now = NOW + 86400 + i;
+            let start = std::time::Instant::now();
+            let draw = session.draw(None, now, &mut rng, |_: &str| Ok(())).unwrap();
+            let draw_us = start.elapsed().as_micros();
+            let token = session
+                .presented(&draw.question, &draw.prepared, now, Origin::Manual)
+                .unwrap();
+            let start = std::time::Instant::now();
+            if i % 2 == 0 {
+                assert!(session.answer(&token, true, now).unwrap());
+            } else {
+                session.submit_answer(&token, true, now).unwrap();
+            }
+            let callback_us = start.elapsed().as_micros();
+            session.flush_answers().unwrap();
+            let saved_us = start.elapsed().as_micros();
+            assert!(!session.answer(&token, true, now).unwrap());
+            samples.push(serde_json::json!({"deferred":i % 2 != 0, "draw_us":draw_us,
+                "callback_us":callback_us, "saved_us":saved_us}));
+        }
+        assert_eq!(
+            persistence.load().unwrap().reviews.back().unwrap().at,
+            NOW + 86409
+        );
         let result = serde_json::json!({ "cards":20000, "mode_states":60000, "recent_reviews":MAX_REVIEWS,
             "bytes":bytes, "selection_ms":selection_ms, "reconciliation_ms":reconciliation_ms,
-            "save_ms":save_ms, "load_ms":load_ms });
-        let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("local_artifacts/adaptive_practice_build/scale.json");
-        std::fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+            "save_ms":save_ms, "load_ms":load_ms, "answers":samples });
         println!("{result}");
     }
 }

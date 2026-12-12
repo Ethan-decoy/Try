@@ -140,7 +140,7 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     assert!(main.get_editor_prompt_preview().formula_width > 0.0);
                     assert!(main.get_editor_answer_preview().formula_width > 0.0);
                     let before = app.store.load().unwrap();
-                    main.set_editor_answer("".into());
+                    type_content(app, &main, 1, "");
                     main.invoke_save_editor();
                     assert!(!main.get_editor_error().is_empty());
                     assert!(main.get_editor_visible());
@@ -149,7 +149,9 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     assert!(!main.get_editor_visible());
                     assert_eq!(app.store.load().unwrap(), before);
                     main.invoke_edit_card(2);
-                    main.set_editor_prompt("√3/2 = ?（编辑）".into());
+                    main.invoke_activate_content(0);
+                    main.invoke_set_content_formula(false);
+                    type_content(app, &main, 0, "√3/2 = ?（编辑）");
                     main.invoke_save_editor();
                     let saved = app.store.load().unwrap();
                     assert_eq!(saved.packs[0].cards[2].prompt, "√3/2 = ?（编辑）");
@@ -161,8 +163,8 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                 2 => {
                     let main = main_window(app);
                     assert_eq!(main.get_editor_title(), "新增题目");
-                    main.set_editor_prompt("犹豫的英文动词？".into());
-                    main.set_editor_answer("hesitate".into());
+                    type_content(app, &main, 0, "犹豫的英文动词？");
+                    type_content(app, &main, 1, "hesitate");
                     main.invoke_save_editor();
                     assert!(!main.get_editor_visible());
                     let saved = app.store.load().unwrap();
@@ -294,7 +296,7 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                 }
                 7 => {
                     let main = main_window(app);
-                    main.set_editor_statement("hesitate 表示犹豫".into());
+                    type_content(app, &main, 4, "hesitate 表示犹豫");
                     main.invoke_select_truth(true);
                     main.invoke_save_editor();
                     assert!(
@@ -309,8 +311,8 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     let main = main_window(app);
                     assert!(main.get_editor_new_pack());
                     main.set_editor_pack_name("我的词汇".into());
-                    main.set_editor_prompt("尝试的英文？".into());
-                    main.set_editor_answer("try".into());
+                    type_content(app, &main, 0, "尝试的英文？");
+                    type_content(app, &main, 1, "try");
                     main.invoke_set_editor_answer_mode(2);
                     main.invoke_set_editor_answer_mode(0);
                     snapshot(main.window(), checks.output.join("new_pack_editor.png"));
@@ -325,7 +327,7 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     );
                     let before = saved;
                     main.invoke_edit_card(0);
-                    main.set_editor_prompt("未保存内容".into());
+                    type_content(app, &main, 0, "未保存内容");
                     main.invoke_cancel_editor();
                     assert_eq!(app.store.load().unwrap(), before);
                     main.invoke_select_pack(0);
@@ -768,7 +770,7 @@ fn question_deletion_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     type_content(app, &main, 0, "7/3");
                     std::fs::write(
                         checks.output.join("draft.txt"),
-                        main.get_editor_prompt().as_bytes(),
+                        app.editor_fields()[0].input().as_bytes(),
                     )
                     .unwrap();
                 }
@@ -792,7 +794,7 @@ fn question_deletion_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     assert!(!main.get_card_delete_pending());
                     assert!(main.get_editor_visible());
                     assert_eq!(
-                        main.get_editor_prompt(),
+                        app.editor_fields()[0].input(),
                         std::fs::read_to_string(checks.output.join("draft.txt")).unwrap()
                     );
                     click_card_delete(&main, false);
@@ -1585,6 +1587,17 @@ fn quick_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         "Question and answer remain distinct at the minimum width"
                     );
                     snapshot(main.window(), checks.output.join("quick_compact.png"));
+                    assert!(main.get_knowledge_only());
+                    assert_eq!(main.get_cards().row_data(1).unwrap().answer_mode, 1);
+                    assert_eq!(main.get_cards().row_data(2).unwrap().answer_mode, 2);
+                    let id = main.get_cards().row_data(0).unwrap().id;
+                    assert!(
+                        !main
+                            .invoke_save_quick_answer("test_pack".into(), id.clone(), "9/11".into())
+                            .is_empty(),
+                        "Knowledge mode never edits the underlying answer"
+                    );
+                    main.invoke_toggle_knowledge_mode();
                     let before = app.store.load().unwrap();
                     assert!(
                         !main
@@ -1600,8 +1613,6 @@ fn quick_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         before,
                         "A stale row identifier never edits another card"
                     );
-                    main.invoke_toggle_knowledge_mode();
-                    let id = main.get_cards().row_data(0).unwrap().id;
                     assert!(
                         main.invoke_save_quick_answer(
                             "test_pack".into(),

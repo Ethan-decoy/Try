@@ -1,6 +1,6 @@
 [package]
 name = "try"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.92"
 publish = false
@@ -21,7 +21,7 @@ required-features = ["native_checks", "distribution"]
 resolver = "3"
 
 [workspace.dependencies]
-slint-math-input = { git = "https://github.com/Ethan-decoy/slint_math_input.git", rev = "89087716caebcf25c6f19e7d50d8ae8472fe329e", default-features = false }
+slint-math-input = { git = "https://github.com/Ethan-decoy/slint_math_input.git", rev = "0df92fc1d8ae498c3c22dbd1b445b9dced7bbd68", default-features = false }
 
 [dependencies]
 slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "system-tray", "compat-1-18", "unstable-winit-030"] }

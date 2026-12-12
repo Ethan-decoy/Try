@@ -181,9 +181,9 @@ impl App {
                 busy = true;
             }
             UpdateTransfer::Ready(_) => {
-                if self.has_pending_update_edits() {
+                if let Some(reason) = self.restart_wait_reason() {
                     action_kind = 1;
-                    text = tr!("等待编辑完成").into();
+                    text = reason.into();
                     action = tr!("取消").into();
                 } else {
                     action_kind = 2;
@@ -433,16 +433,49 @@ impl App {
         );
     }
 
-    fn has_pending_update_edits(&self) -> bool {
+    pub(super) fn has_pending_update_edits(&self) -> bool {
         self.editor.borrow().is_some()
+            || self.pending_judgment.borrow().is_some()
             || self.pack_transfer.borrow().is_running()
             || self.pending_import.borrow().is_some()
-            || self.structured_math.borrow().is_some()
+            || self
+                .structured_math
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, edit)| edit.has_changes())
+            || self.practice.try_borrow().map_or(true, |active| {
+                active.as_ref().is_some_and(|session| {
+                    !session.answered()
+                        && !session.prepared.knowledge_only
+                        && session.prepared.mode == AnswerMode::Input
+                        && !session.prepared.allows_formula_input()
+                        && !session.window.get_answer_text().is_empty()
+                })
+            })
             || self.main_window.borrow().as_ref().is_some_and(|window| {
-                window.get_name_editing()
+                window.get_quick_dirty()
+                    || window.get_quiet_time_dirty()
+                    || window.get_leave_pending()
+                    || window.get_name_editing()
                     || window.get_description_editing()
                     || window.get_tag_editing()
             })
+    }
+
+    // A download can start with an empty answer. Once ready, wait through
+    // feedback and mode changes until retire_practice resumes the update.
+    fn restart_wait_reason(&self) -> Option<&'static str> {
+        if self
+            .practice
+            .try_borrow()
+            .map_or(true, |session| session.is_some())
+        {
+            Some(tr!("等待练习结束"))
+        } else if self.has_pending_update_edits() {
+            Some(tr!("等待编辑完成"))
+        } else {
+            None
+        }
     }
 
     pub(super) fn resume_ready_update(self: &Rc<Self>) {
@@ -469,7 +502,7 @@ impl App {
         ) {
             return;
         }
-        if self.has_pending_update_edits() {
+        if self.restart_wait_reason().is_some() {
             self.refresh_update_status();
             return;
         }

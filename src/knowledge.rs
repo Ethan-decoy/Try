@@ -32,6 +32,7 @@ const STARTER_PACKS: &[(&str, &[u8])] = &[
 ];
 
 pub type AppResult<T> = Result<T, String>;
+pub(crate) const MAX_LIBRARY_CARDS: usize = 20_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,18 +113,14 @@ impl AnswerContent {
         ContentFormat::from_latex(self.latex.as_deref())
     }
 
-    fn same_notation(&self, text: &str, latex: Option<&str>, compare_mixed: bool) -> bool {
+    fn same_notation(&self, text: &str, latex: Option<&str>) -> bool {
         if self.text.trim() == text.trim() {
             return true;
         }
         match (self.latex.as_deref(), latex) {
             (Some(own), Some(other)) => crate::math_answer::matches_formula(own, other, &[]),
-            (Some(own), None) if compare_mixed => {
-                crate::math_answer::matches_formula(text, own, &[])
-            }
-            (None, Some(other)) if compare_mixed => {
-                crate::math_answer::matches_formula(&self.text, other, &[])
-            }
+            (Some(own), None) => crate::math_answer::matches_formula(text, own, &[]),
+            (None, Some(other)) => crate::math_answer::matches_formula(&self.text, other, &[]),
             _ => false,
         }
     }
@@ -183,35 +180,38 @@ impl Card {
 
     /// Check the completed document from the formula editor in its original notation.
     pub fn accepts_edited_formula(&self, latex: &str) -> bool {
-        self.answer_latex.as_deref().is_some_and(|reference| {
-            crate::math_answer::matches_edited_formula(
-                latex,
-                reference,
-                std::iter::once(self.answer.as_str())
-                    .chain(self.aliases.iter().map(String::as_str)),
-            )
-        })
+        self.assess_edited_formula(latex) == crate::math_answer::Assessment::Correct
+    }
+
+    pub fn assess_edited_formula(&self, latex: &str) -> crate::math_answer::Assessment {
+        let Some(reference) = self.answer_latex.as_deref() else {
+            return crate::math_answer::Assessment::CannotAssess;
+        };
+        // A display spelling can be ambiguous (nx¹²). Only the authored
+        // formula and explicit aliases may define accepted structures.
+        crate::math_answer::assess_edited_formula(
+            latex,
+            reference,
+            self.aliases.iter().map(String::as_str),
+        )
     }
 
     /// A written text alias can include closed, empty delimiters such as transpose().
     pub fn edited_literal_spelling(&self, draft: &str) -> Option<&str> {
         self.answer_latex.as_ref()?;
-        std::iter::once(self.answer.as_str())
-            .chain(self.aliases.iter().map(String::as_str))
-            .map(str::trim)
+        self.aliases
+            .iter()
+            .map(|alias| alias.trim())
             .find(|spelling| crate::math_answer::matches_edited_literal(draft, spelling))
     }
 
-    pub(crate) fn choice_matches_answer(
-        &self,
-        option: &AnswerContent,
-        compare_mixed: bool,
-    ) -> bool {
-        (compare_mixed && self.accepts(&option.text))
-            || option.same_notation(&self.answer, self.answer_latex.as_deref(), compare_mixed)
-            || self.aliases.iter().any(|alias| {
-                option.same_notation(alias, None, compare_mixed || self.answer_latex.is_some())
-            })
+    pub(crate) fn choice_matches_answer(&self, option: &AnswerContent) -> bool {
+        self.accepts(&option.text)
+            || option.same_notation(&self.answer, self.answer_latex.as_deref())
+            || self
+                .aliases
+                .iter()
+                .any(|alias| option.same_notation(alias, None))
     }
 
     pub(crate) fn discard_stale_aliases(&mut self, original: &Self) {
@@ -248,6 +248,66 @@ pub struct KnowledgePack {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub cards: Vec<Card>,
+}
+
+/// A deserializer may include an entire input string in a type error.
+/// Only surface positions, short field names and recognizable schema hints.
+pub(crate) fn pack_json_error(error: serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let detail = match error.classify() {
+        Category::Eof => tr!("JSON 不完整，请检查文件末尾。").to_owned(),
+        Category::Syntax => tr!(
+            "第 {line} 行，第 {column} 列附近有语法错误。",
+            line = error.line(),
+            column = error.column().max(1)
+        ),
+        Category::Data => pack_field_error(&error.to_string()),
+        Category::Io => error.to_string(),
+    };
+    tr!("无法读取知识包 JSON：{error}", error = detail)
+}
+
+fn pack_field_error(message: &str) -> String {
+    if let Some((kind, rest)) = message.split_once(" field `")
+        && let Some((field, _)) = rest.split_once('`')
+        && !field.is_empty()
+        && field.len() <= 48
+        && field
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+    {
+        match kind {
+            "missing" => return tr!("缺少字段“{field}”。", field = field),
+            "duplicate" => return tr!("字段“{field}”重复。", field = field),
+            "unknown" => return tr!("无法识别字段“{field}”。", field = field),
+            _ => {}
+        }
+    }
+    if message.starts_with(tr!("知识包包含多余或过多的图片资源。")) {
+        return tr!("知识包包含多余或过多的图片资源。").into();
+    }
+    if message
+        .rsplit_once(", expected ")
+        .is_some_and(|(_, kind)| kind.starts_with("a sequence"))
+    {
+        return tr!("请检查 cards、aliases 和 distractors 的值是否为数组。").into();
+    }
+    tr!("请检查字段名称和数据类型。").into()
+}
+
+// The duplicate-ID check also builds the lookup used by all references to
+// this pack. Its lifetime prevents reusing it after an edit or ID migration.
+struct CheckedPack<'a> {
+    pack: &'a KnowledgePack,
+    cards: HashMap<&'a str, &'a Card>,
+}
+
+impl CheckedPack<'_> {
+    fn supports(&self, card_id: &str, mode: AnswerMode) -> bool {
+        self.cards
+            .get(card_id)
+            .is_some_and(|card| card.supports(mode))
+    }
 }
 
 impl KnowledgePack {
@@ -309,32 +369,44 @@ impl KnowledgePack {
         }
         // Accept UTF-8 files saved by editors that include a byte-order mark.
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-        let pack: Self = serde_json::from_slice(bytes)
-            .map_err(|error| tr!("无法读取知识包 JSON：{error}", error = error))?;
+        let pack: Self = serde_json::from_slice(bytes).map_err(pack_json_error)?;
         pack.validate()?;
         Ok(pack)
     }
 
     pub fn validate(&self) -> AppResult<()> {
-        self.validate_with_mixed_choices(|_| true)
+        self.validate_content(|_| true).map(drop)
     }
 
-    fn validate_with_mixed_choices(&self, check_mixed: impl Fn(usize) -> bool) -> AppResult<()> {
+    pub(crate) fn check_export_size(&self) -> AppResult<()> {
+        self.check_size_after_edit(None)
+    }
+
+    fn check_size_after_edit(&self, previous: Option<&Self>) -> AppResult<()> {
+        let size = |pack: &Self| {
+            serde_json::to_vec(pack)
+                .map(|bytes| bytes.len() as u64)
+                .map_err(|error| error.to_string())
+        };
+        let bytes = size(self)?;
+        // Old packs could grow past the export limit when IDs were assigned.
+        // Allow incremental repairs, but never increase an existing overage.
+        if bytes > MAX_PACK_BYTES && bytes > previous.map(size).transpose()?.unwrap_or(0) {
+            return Err(tr!("这个知识包超过 2 MiB，请拆分后再导出。").into());
+        }
+        Ok(())
+    }
+
+    // A new notation rule can make two old choices equivalent. Recheck their
+    // meaning only on authoring/import. The schema is checked on every path.
+    fn validate_content(
+        &self,
+        check_choices: impl Fn(usize) -> bool,
+    ) -> AppResult<CheckedPack<'_>> {
         if self.format != "try" || self.schema_version != 1 {
             return Err(tr!("请选择 format 为 try、schema_version 为 1 的知识包。").into());
         }
-        if self.id.is_empty()
-            || self.id.len() > 80
-            || !self
-                .id
-                .bytes()
-                .next()
-                .is_some_and(|c| c.is_ascii_lowercase())
-            || !self
-                .id
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-        {
+        if !valid_id(&self.id) {
             return Err(
                 tr!("知识包 id 须以小写英文字母开头，只使用小写字母、数字和下划线。").into(),
             );
@@ -349,7 +421,7 @@ impl KnowledgePack {
         if self.cards.len() > 2000 {
             return Err(tr!("每个知识包最多保存 2000 道题。").into());
         }
-        let mut card_ids = HashSet::new();
+        let mut cards = HashMap::with_capacity(self.cards.len());
         for (index, card) in self.cards.iter().enumerate() {
             if card
                 .prompt_image
@@ -358,8 +430,8 @@ impl KnowledgePack {
             {
                 return Err(tr!("图片资源标识无效。").into());
             }
-            if let Some(id) = &card.id
-                && (!valid_id(id) || !card_ids.insert(id))
+            if let Some(id) = card.id.as_deref()
+                && (!valid_id(id) || cards.insert(id, card).is_some())
             {
                 return Err(tr!("第 {p0} 题的 id 无效或重复。", p0 = index + 1));
             }
@@ -415,25 +487,23 @@ impl KnowledgePack {
                 if card.distractors.len() != 2 {
                     return Err(tr!("第 {p0} 题需要两个干扰项。", p0 = index + 1));
                 }
-                let compare_mixed = check_mixed(index);
-                let mut distinct: Vec<&AnswerContent> = Vec::new();
                 for option in &card.distractors {
                     validate_content(&option.text, &option.latex)?;
-                    if card.choice_matches_answer(option, compare_mixed)
-                        || distinct.iter().any(|previous| {
-                            option.same_notation(
-                                &previous.text,
-                                previous.latex.as_deref(),
-                                compare_mixed,
-                            )
-                        })
-                    {
-                        return Err(tr!(
-                            "第 {p0} 题的干扰项重复，或与正确答案相同。",
-                            p0 = index + 1
-                        ));
-                    }
-                    distinct.push(option);
+                }
+                if check_choices(index)
+                    && (card
+                        .distractors
+                        .iter()
+                        .any(|option| card.choice_matches_answer(option))
+                        || card.distractors[1].same_notation(
+                            &card.distractors[0].text,
+                            card.distractors[0].latex.as_deref(),
+                        ))
+                {
+                    return Err(tr!(
+                        "第 {p0} 题的干扰项重复，或与正确答案相同。",
+                        p0 = index + 1
+                    ));
                 }
             }
             if let Some(statement) = &card.true_false {
@@ -441,7 +511,7 @@ impl KnowledgePack {
                 validate_content(&statement.correction, &statement.correction_latex)?;
             }
         }
-        Ok(())
+        Ok(CheckedPack { pack: self, cards })
     }
 }
 
@@ -579,6 +649,12 @@ pub struct Library {
     pub packs: Vec<KnowledgePack>,
 }
 
+/// A settings draft can consult question content but cannot change it.
+pub struct Preferences<'a> {
+    pub settings: &'a mut Settings,
+    pub(crate) packs: &'a [KnowledgePack],
+}
+
 fn deserialize_profile_settings<'de, D>(deserializer: D) -> Result<Settings, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -658,6 +734,35 @@ impl Library {
     }
 
     pub fn validate(&self) -> AppResult<()> {
+        let packs = self.validate_packs(self.packs.iter())?;
+        self.settings.validate_references(&packs)
+    }
+
+    /// Only for unchanged packs that have already passed validate_packs.
+    /// Validate every new reference without parsing every formula again.
+    pub(crate) fn validate_preferences(&self) -> AppResult<()> {
+        self.validate_header()?;
+        let packs = self
+            .packs
+            .iter()
+            .map(|pack| {
+                let cards = if self.settings.excluded_card_ids.contains_key(&pack.id)
+                    || self.settings.card_answer_modes.contains_key(&pack.id)
+                {
+                    pack.cards
+                        .iter()
+                        .filter_map(|card| Some((card.id.as_deref()?, card)))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                (pack.id.as_str(), CheckedPack { pack, cards })
+            })
+            .collect();
+        self.settings.validate_references(&packs)
+    }
+
+    fn validate_header(&self) -> AppResult<()> {
         if self.format != "try_state" || self.schema_version != 1 {
             return Err(tr!("本地数据版本暂不支持，请保留原文件。").into());
         }
@@ -668,16 +773,6 @@ impl Library {
             || !(1..=60).contains(&self.settings.knowledge_seconds)
         {
             return Err(tr!("出题间隔须为 1 至 1440 分钟，两项停留时间须为 1 至 60 秒。").into());
-        }
-        if self.packs.len() > 64
-            || self
-                .packs
-                .iter()
-                .map(|pack| pack.cards.len())
-                .sum::<usize>()
-                > 20_000
-        {
-            return Err(tr!("首版最多保存 64 个知识包、共 20000 道题。").into());
         }
         if self
             .settings
@@ -694,65 +789,141 @@ impl Library {
         {
             return Err(tr!("保存的练习卡片尺寸无效，请保留原文件。").into());
         }
-        let mut ids = HashSet::new();
-        for pack in &self.packs {
-            // Previously saved mixed choices remain editable. New imports and
-            // edits enforce the current rule and practice grades their equivalents.
-            pack.validate_with_mixed_choices(|_| false)?;
-            if !ids.insert(pack.id.as_str()) {
+        Ok(())
+    }
+
+    fn validate_packs<'a>(
+        &self,
+        packs: impl ExactSizeIterator<Item = &'a KnowledgePack> + Clone,
+    ) -> AppResult<HashMap<&'a str, CheckedPack<'a>>> {
+        self.validate_header()?;
+        if packs.len() > 64
+            || packs.clone().map(|pack| pack.cards.len()).sum::<usize>() > MAX_LIBRARY_CARDS
+        {
+            return Err(tr!("首版最多保存 64 个知识包、共 20000 道题。").into());
+        }
+        let mut checked = HashMap::with_capacity(packs.len());
+        for pack in packs {
+            let content = pack.validate_content(|_| false)?;
+            if checked.insert(pack.id.as_str(), content).is_some() {
                 return Err(tr!("知识包 id 重复：{p0}", p0 = pack.id));
             }
         }
+        Ok(checked)
+    }
+
+    // Stage only the affected pack and its settings. Check all cross-pack
+    // references against this view before publishing either change.
+    fn publish_pack(
+        &mut self,
+        index: Option<usize>,
+        pack: KnowledgePack,
+        configure: impl FnOnce(&mut Settings, &CheckedPack<'_>) -> AppResult<()>,
+    ) -> AppResult<()> {
+        let mut packs: Vec<_> = self.packs.iter().collect();
+        if let Some(index) = index {
+            packs[index] = &pack;
+        } else {
+            packs.push(&pack);
+        }
+        let checked = self.validate_packs(packs.iter().copied())?;
+        let mut settings = self.settings.clone();
+        configure(&mut settings, &checked[pack.id.as_str()])?;
+        settings.validate_references(&checked)?;
+        if let Some(index) = index {
+            self.packs[index] = pack;
+        } else {
+            self.packs.push(pack);
+        }
+        self.settings = settings;
+        Ok(())
+    }
+}
+
+impl Settings {
+    fn remove_card_mode(&mut self, pack_id: &str, card_id: &str) {
+        if let Some(modes) = self.card_answer_modes.get_mut(pack_id) {
+            modes.remove(card_id);
+            if modes.is_empty() {
+                self.card_answer_modes.remove(pack_id);
+            }
+        }
+    }
+
+    fn apply_card_mode(&mut self, pack_id: &str, card: &Card, mode: AnswerMode) -> AppResult<()> {
+        let card_id = card
+            .id
+            .as_deref()
+            .ok_or(tr!("题目标识缺失，请重新载入题库。"))?;
+        if !card.supports(mode) {
+            return Err(match mode {
+                AnswerMode::MultipleChoice => tr!("请为这道题补齐两个错误选项，再保存选择题设置。"),
+                AnswerMode::TrueFalse => tr!("请为这道题补齐判断陈述，再保存判断题设置。"),
+                AnswerMode::Input => unreachable!(),
+            }
+            .into());
+        }
+        if mode == AnswerMode::Input {
+            self.remove_card_mode(pack_id, card_id);
+        } else {
+            self.card_answer_modes
+                .entry(pack_id.into())
+                .or_default()
+                .insert(card_id.into(), mode);
+        }
+        Ok(())
+    }
+
+    fn validate_references(&self, packs: &HashMap<&str, CheckedPack<'_>>) -> AppResult<()> {
         let mut enabled = HashSet::new();
-        for id in &self.settings.enabled_pack_ids {
-            if !ids.contains(id.as_str()) || !enabled.insert(id.as_str()) {
+        for id in &self.enabled_pack_ids {
+            if !packs.contains_key(id.as_str()) || !enabled.insert(id.as_str()) {
                 return Err(tr!("启用的知识包列表含有不存在或重复的 id。").into());
             }
         }
-        for (id, mode) in &self.settings.answer_modes {
-            if !self
-                .packs
-                .iter()
-                .any(|pack| &pack.id == id && pack.supports(*mode))
+        for (id, mode) in &self.answer_modes {
+            if !packs
+                .get(id.as_str())
+                .is_some_and(|p| p.pack.supports(*mode))
             {
                 return Err(tr!("答题方式引用了不存在或内容不完整的知识包。").into());
             }
         }
-        for (pack_id, modes) in &self.settings.card_answer_modes {
-            let pack = self
-                .packs
-                .iter()
-                .find(|pack| &pack.id == pack_id)
+        for (pack_id, modes) in &self.card_answer_modes {
+            let pack = packs
+                .get(pack_id.as_str())
                 .ok_or(tr!("答题方式引用了不存在的知识包。"))?;
             for (card_id, mode) in modes {
-                if !pack.cards.iter().any(|card| {
-                    card.id.as_deref() == Some(card_id.as_str()) && card.supports(*mode)
-                }) {
+                if !pack.supports(card_id, *mode) {
                     return Err(tr!("答题方式引用了不存在或内容不完整的题目。").into());
                 }
             }
         }
-        for (pack_id, config) in &self.settings.pack_practice_configs {
-            if !self.packs.iter().any(|pack| {
-                &pack.id == pack_id && config.answer_mode().is_none_or(|mode| pack.supports(mode))
+        for (pack_id, config) in &self.pack_practice_configs {
+            if !packs.get(pack_id.as_str()).is_some_and(|p| {
+                config
+                    .answer_mode()
+                    .is_none_or(|mode| p.pack.supports(mode))
             }) {
                 return Err(tr!("练习配置引用了不存在或内容不完整的知识包。").into());
             }
         }
-        for (pack_id, excluded) in &self.settings.excluded_card_ids {
-            let pack = self
-                .packs
-                .iter()
-                .find(|pack| &pack.id == pack_id)
+        for (pack_id, excluded) in &self.excluded_card_ids {
+            let pack = packs
+                .get(pack_id.as_str())
                 .ok_or(tr!("单题参与设置引用了不存在的知识包。"))?;
-            let ids: HashSet<&str> = pack.cards.iter().filter_map(|c| c.id.as_deref()).collect();
-            if excluded.iter().any(|id| !ids.contains(id.as_str())) {
+            if excluded
+                .iter()
+                .any(|id| !pack.cards.contains_key(id.as_str()))
+            {
                 return Err(tr!("单题参与设置引用了不存在的题目。").into());
             }
         }
         Ok(())
     }
+}
 
+impl Library {
     pub fn card_answer_mode(&self, pack_id: &str, card_id: &str) -> AnswerMode {
         self.settings
             .card_answer_modes
@@ -779,6 +950,29 @@ impl Library {
         card_id: &str,
         mode: AnswerMode,
     ) -> AppResult<()> {
+        self.preferences()
+            .set_card_answer_mode(pack_id, card_id, mode)
+    }
+
+    pub fn set_all_answer_modes(&mut self, id: &str, mode: AnswerMode) -> AppResult<()> {
+        self.preferences().set_all_answer_modes(id, mode)
+    }
+
+    fn preferences(&mut self) -> Preferences<'_> {
+        Preferences {
+            settings: &mut self.settings,
+            packs: &self.packs,
+        }
+    }
+}
+
+impl Preferences<'_> {
+    pub fn set_card_answer_mode(
+        &mut self,
+        pack_id: &str,
+        card_id: &str,
+        mode: AnswerMode,
+    ) -> AppResult<()> {
         let card = self
             .packs
             .iter()
@@ -789,29 +983,7 @@ impl Library {
                     .find(|card| card.id.as_deref() == Some(card_id))
             })
             .ok_or(tr!("这道题已不存在，请重新选择。"))?;
-        if !card.supports(mode) {
-            return Err(match mode {
-                AnswerMode::MultipleChoice => tr!("请为这道题补齐两个错误选项，再保存选择题设置。"),
-                AnswerMode::TrueFalse => tr!("请为这道题补齐判断陈述，再保存判断题设置。"),
-                AnswerMode::Input => unreachable!(),
-            }
-            .into());
-        }
-        if mode == AnswerMode::Input {
-            if let Some(modes) = self.settings.card_answer_modes.get_mut(pack_id) {
-                modes.remove(card_id);
-                if modes.is_empty() {
-                    self.settings.card_answer_modes.remove(pack_id);
-                }
-            }
-        } else {
-            self.settings
-                .card_answer_modes
-                .entry(pack_id.into())
-                .or_default()
-                .insert(card_id.into(), mode);
-        }
-        Ok(())
+        self.settings.apply_card_mode(pack_id, card, mode)
     }
 
     pub fn set_all_answer_modes(&mut self, id: &str, mode: AnswerMode) -> AppResult<()> {
@@ -849,44 +1021,54 @@ impl Library {
         }
         Ok(())
     }
+}
 
-    pub fn rename_pack(&mut self, id: &str, name: &str) -> AppResult<()> {
+impl Library {
+    fn edit_pack_metadata(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&mut KnowledgePack) -> AppResult<()>,
+    ) -> AppResult<()> {
         let pack = self
             .packs
             .iter_mut()
             .find(|pack| pack.id == id)
             .ok_or(tr!("这个知识包已不存在，请重新选择。"))?;
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > 80 {
-            return Err(tr!("知识包名称须为 1 至 80 个字符。").into());
-        }
-        pack.name = name.to_owned();
+        let mut candidate = pack.clone();
+        edit(&mut candidate)?;
+        candidate.check_size_after_edit(Some(pack))?;
+        *pack = candidate;
         Ok(())
+    }
+
+    pub fn rename_pack(&mut self, id: &str, name: &str) -> AppResult<()> {
+        self.edit_pack_metadata(id, |pack| {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 80 {
+                return Err(tr!("知识包名称须为 1 至 80 个字符。").into());
+            }
+            pack.name = name.to_owned();
+            Ok(())
+        })
     }
 
     pub fn set_pack_description(&mut self, id: &str, description: &str) -> AppResult<()> {
-        let pack = self
-            .packs
-            .iter_mut()
-            .find(|pack| pack.id == id)
-            .ok_or(tr!("这个知识包已不存在，请重新选择。"))?;
-        let description = description.trim();
-        if description.chars().count() > 2000 {
-            return Err(tr!("知识包介绍最多 2000 个字符。").into());
-        }
-        pack.description = description.to_owned();
-        Ok(())
+        self.edit_pack_metadata(id, |pack| {
+            let description = description.trim();
+            if description.chars().count() > 2000 {
+                return Err(tr!("知识包介绍最多 2000 个字符。").into());
+            }
+            pack.description = description.to_owned();
+            Ok(())
+        })
     }
 
     pub fn set_pack_tag(&mut self, id: &str, tag: &str) -> AppResult<()> {
-        let pack = self
-            .packs
-            .iter_mut()
-            .find(|pack| pack.id == id)
-            .ok_or(tr!("这个知识包已不存在，请重新选择。"))?;
-        validate_pack_tag(tag)?;
-        pack.tag = tag.trim().to_owned();
-        Ok(())
+        self.edit_pack_metadata(id, |pack| {
+            validate_pack_tag(tag)?;
+            pack.tag = tag.trim().to_owned();
+            Ok(())
+        })
     }
 
     pub fn is_enabled(&self, id: &str) -> bool {
@@ -916,15 +1098,35 @@ impl Library {
         if !self.is_enabled(&pack.id) {
             return 0;
         }
-        let excluded = self.settings.excluded_card_ids.get(&pack.id);
+        let Some(excluded) = self.settings.excluded_card_ids.get(&pack.id) else {
+            return pack.cards.len();
+        };
         pack.cards
             .iter()
-            .filter(|card| {
-                !excluded.is_some_and(|ids| card.id.as_ref().is_some_and(|id| ids.contains(id)))
-            })
+            .filter(|card| !card.id.as_ref().is_some_and(|id| excluded.contains(id)))
             .count()
     }
 
+    pub fn set_card_enabled(
+        &mut self,
+        pack_id: &str,
+        card_id: &str,
+        enabled: bool,
+    ) -> AppResult<()> {
+        self.preferences()
+            .set_card_enabled(pack_id, card_id, enabled)
+    }
+
+    pub fn set_pack_enabled(&mut self, id: &str, enabled: bool) -> AppResult<()> {
+        self.preferences().set_pack_enabled(id, enabled)
+    }
+
+    pub fn set_all_cards_enabled(&mut self, id: &str, enabled: bool) -> AppResult<()> {
+        self.preferences().set_all_cards_enabled(id, enabled)
+    }
+}
+
+impl Preferences<'_> {
     pub fn set_card_enabled(
         &mut self,
         pack_id: &str,
@@ -943,7 +1145,12 @@ impl Library {
         {
             return Err(tr!("这道题已不存在，请重新选择。").into());
         }
-        if !self.is_enabled(pack_id) {
+        if !self
+            .settings
+            .enabled_pack_ids
+            .iter()
+            .any(|id| id == pack_id)
+        {
             if !enabled {
                 return Ok(());
             }
@@ -1017,7 +1224,9 @@ impl Library {
         self.settings.excluded_card_ids.remove(id);
         Ok(())
     }
+}
 
+impl Library {
     pub fn delete_pack(&mut self, id: &str) -> AppResult<()> {
         let index = self
             .packs
@@ -1037,57 +1246,55 @@ impl Library {
 
     pub fn import(&mut self, mut pack: KnowledgePack, replace: bool) -> AppResult<()> {
         pack.validate()?;
-        let mut candidate = self.clone();
-        if let Some(index) = candidate.packs.iter().position(|item| item.id == pack.id) {
+        if let Some(index) = self.packs.iter().position(|item| item.id == pack.id) {
             if !replace {
                 return Err(tr!("此 id 的知识包已存在，请确认后替换。").into());
             }
-            pack.assign_card_ids(Some(&candidate.packs[index]));
-            let previous = &candidate.packs[index];
-            let all_selected = candidate.pack_enabled_card_count(previous) == previous.cards.len();
-            let known: HashSet<&str> = previous
-                .cards
-                .iter()
-                .filter_map(|card| card.id.as_deref())
-                .collect();
-            let previously_excluded = candidate.settings.excluded_card_ids.get(&pack.id);
+            let previous = &self.packs[index];
+            pack.assign_card_ids(Some(previous));
+            pack.check_export_size()?;
+            let all_selected = self.pack_enabled_card_count(previous) == previous.cards.len();
+            let known = (!all_selected).then(|| {
+                previous
+                    .cards
+                    .iter()
+                    .filter_map(|card| card.id.as_deref())
+                    .collect::<HashSet<_>>()
+            });
+            let previously_excluded = self.settings.excluded_card_ids.get(&pack.id);
             let excluded: BTreeSet<String> = pack
                 .cards
                 .iter()
                 .filter_map(|card| card.id.as_ref())
                 .filter(|id| {
                     previously_excluded.is_some_and(|ids| ids.contains(*id))
-                        || (!all_selected && !known.contains(id.as_str()))
+                        || known.as_ref().is_some_and(|old| !old.contains(id.as_str()))
                 })
                 .cloned()
                 .collect();
-            if excluded.is_empty() {
-                candidate.settings.excluded_card_ids.remove(&pack.id);
-            } else {
-                candidate
-                    .settings
-                    .excluded_card_ids
-                    .insert(pack.id.clone(), excluded);
-            }
-            if let Some(modes) = candidate.settings.card_answer_modes.get_mut(&pack.id) {
-                modes.retain(|id, mode| {
-                    pack.cards
-                        .iter()
-                        .any(|card| card.id.as_ref() == Some(id) && card.supports(*mode))
-                });
-                if modes.is_empty() {
-                    candidate.settings.card_answer_modes.remove(&pack.id);
+            self.publish_pack(Some(index), pack, |settings, checked| {
+                let pack_id = &checked.pack.id;
+                if excluded.is_empty() {
+                    settings.excluded_card_ids.remove(pack_id);
+                } else {
+                    settings.excluded_card_ids.insert(pack_id.clone(), excluded);
                 }
-            }
-            candidate.packs[index] = pack;
+                if let Some(modes) = settings.card_answer_modes.get_mut(pack_id) {
+                    modes.retain(|id, mode| checked.supports(id, *mode));
+                    if modes.is_empty() {
+                        settings.card_answer_modes.remove(pack_id);
+                    }
+                }
+                Ok(())
+            })
         } else {
             pack.assign_card_ids(None);
-            candidate.settings.enabled_pack_ids.push(pack.id.clone());
-            candidate.packs.push(pack);
+            pack.check_export_size()?;
+            self.publish_pack(None, pack, |settings, checked| {
+                settings.enabled_pack_ids.push(checked.pack.id.clone());
+                Ok(())
+            })
         }
-        candidate.validate()?;
-        *self = candidate;
-        Ok(())
     }
 
     pub fn save_card(&mut self, pack_id: &str, card_id: Option<&str>, card: Card) -> AppResult<()> {
@@ -1104,14 +1311,43 @@ impl Library {
         mut card: Card,
         mode: AnswerMode,
     ) -> AppResult<()> {
+        // Legacy callers send the original aliases with a changed choice.
+        // The editor has already resolved ownership, including explicit edits.
+        if mode == AnswerMode::MultipleChoice
+            && let Some(id) = card_id
+            && let Some(original) =
+                self.packs
+                    .iter()
+                    .find(|pack| pack.id == pack_id)
+                    .and_then(|pack| {
+                        pack.cards
+                            .iter()
+                            .find(|item| item.id.as_deref() == Some(id))
+                    })
+        {
+            card.discard_stale_aliases(original);
+        }
+        if card_id.is_none() {
+            card.id = None;
+        }
+        self.save_edited_card(pack_id, card_id, card, mode)
+    }
+
+    pub fn save_edited_card(
+        &mut self,
+        pack_id: &str,
+        card_id: Option<&str>,
+        mut card: Card,
+        mode: AnswerMode,
+    ) -> AppResult<()> {
         let index = self
             .packs
             .iter()
             .position(|pack| pack.id == pack_id)
             .ok_or(tr!("这个知识包已不存在，请重新选择。"))?;
         let mut pack = self.packs[index].clone();
-        let was_all_selected = self.pack_enabled_card_count(&pack) == pack.cards.len();
         let adding = card_id.is_none();
+        let exclude_new = adding && self.pack_enabled_card_count(&pack) != pack.cards.len();
         let edited_index = if let Some(id) = card_id {
             let card_index = pack
                 .cards
@@ -1120,36 +1356,28 @@ impl Library {
                 .ok_or(tr!("这道题已不存在，请重新选择。"))?;
             let target = &mut pack.cards[card_index];
             card.id = target.id.clone();
-            if mode == AnswerMode::MultipleChoice {
-                card.discard_stale_aliases(target);
-            }
             *target = card;
             card_index
         } else {
-            card.id = None;
+            // A newly authored question keeps the same ID across write retries.
             pack.cards.push(card);
             pack.cards.len() - 1
         };
-        pack.validate_with_mixed_choices(|index| index == edited_index)?;
+        pack.validate_content(|index| index == edited_index)?;
         pack.assign_card_ids(None);
-        let added_id = adding.then(|| pack.cards.last().unwrap().id.clone().unwrap());
-        let target_id = card_id.or(added_id.as_deref()).unwrap().to_owned();
-        let mut candidate = self.clone();
-        candidate.packs[index] = pack;
-        candidate.set_card_answer_mode(pack_id, &target_id, mode)?;
-        if let Some(id) = added_id
-            && !was_all_selected
-        {
-            candidate
-                .settings
-                .excluded_card_ids
-                .entry(pack_id.into())
-                .or_default()
-                .insert(id);
-        }
-        candidate.validate()?;
-        *self = candidate;
-        Ok(())
+        pack.check_size_after_edit(Some(&self.packs[index]))?;
+        self.publish_pack(Some(index), pack, |settings, checked| {
+            let edited = &checked.pack.cards[edited_index];
+            settings.apply_card_mode(pack_id, edited, mode)?;
+            if exclude_new && let Some(id) = &edited.id {
+                settings
+                    .excluded_card_ids
+                    .entry(pack_id.into())
+                    .or_default()
+                    .insert(id.clone());
+            }
+            Ok(())
+        })
     }
 
     pub fn delete_card(&mut self, pack_id: &str, card_id: &str) -> AppResult<()> {
@@ -1163,27 +1391,22 @@ impl Library {
             .iter()
             .position(|card| card.id.as_deref() == Some(card_id))
             .ok_or(tr!("这道题已不存在，请重新选择。"))?;
-        let mut candidate = self.clone();
-        candidate.packs[pack_index].cards.remove(card_index);
-        if let Some(modes) = candidate.settings.card_answer_modes.get_mut(pack_id) {
-            modes.remove(card_id);
-            if modes.is_empty() {
-                candidate.settings.card_answer_modes.remove(pack_id);
+        let mut pack = self.packs[pack_index].clone();
+        pack.cards.remove(card_index);
+        self.publish_pack(Some(pack_index), pack, |settings, checked| {
+            settings.remove_card_mode(pack_id, card_id);
+            if let Some(excluded) = settings.excluded_card_ids.get_mut(pack_id) {
+                excluded.remove(card_id);
+                if excluded.is_empty() {
+                    settings.excluded_card_ids.remove(pack_id);
+                }
             }
-        }
-        if let Some(excluded) = candidate.settings.excluded_card_ids.get_mut(pack_id) {
-            excluded.remove(card_id);
-            if excluded.is_empty() {
-                candidate.settings.excluded_card_ids.remove(pack_id);
+            if checked.pack.cards.is_empty() {
+                settings.answer_modes.remove(pack_id);
+                settings.pack_practice_configs.remove(pack_id);
             }
-        }
-        if candidate.packs[pack_index].cards.is_empty() {
-            candidate.settings.answer_modes.remove(pack_id);
-            candidate.settings.pack_practice_configs.remove(pack_id);
-        }
-        candidate.validate()?;
-        *self = candidate;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Only locally identified, participating cards are eligible for selection.
@@ -1205,7 +1428,7 @@ impl Library {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
         && id.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
@@ -1478,6 +1701,133 @@ mod tests {
         );
         assert_eq!(library.card_answer_mode(&pack_id, added), AnswerMode::Input);
         assert_eq!(library.uniform_answer_mode(&pack_id), None);
+    }
+
+    #[test]
+    fn reference_checks_use_the_named_pack_even_when_card_ids_overlap() {
+        let mut library = Library::default();
+        let mut other = library.packs[0].clone();
+        other.id = "other".into();
+        let shared = other.cards[0].id.clone().unwrap();
+        let absent = other.cards[1].id.take().unwrap();
+        other.cards[0].true_false = None;
+        library.packs.push(other);
+        // V1 still permits absent IDs before migration. They cannot be the
+        // target of a setting, even if another pack contains the desired ID.
+        library.validate().unwrap();
+        library.settings.card_answer_modes.insert(
+            "other".into(),
+            BTreeMap::from([(shared.clone(), AnswerMode::TrueFalse)]),
+        );
+        library
+            .settings
+            .excluded_card_ids
+            .insert("other".into(), BTreeSet::from([absent]));
+        assert_eq!(
+            library.validate().unwrap_err(),
+            tr!("答题方式引用了不存在或内容不完整的题目。")
+        );
+        library
+            .set_card_answer_mode("other", &shared, AnswerMode::Input)
+            .unwrap();
+        assert_eq!(
+            library.validate().unwrap_err(),
+            tr!("单题参与设置引用了不存在的题目。")
+        );
+        library
+            .settings
+            .excluded_card_ids
+            .insert("other".into(), BTreeSet::from([shared]));
+        library.validate().unwrap();
+        assert!(library.ensure_card_ids());
+        library.validate().unwrap();
+    }
+
+    #[test]
+    fn full_pack_replacement_keeps_only_supported_modes_and_current_exclusions() {
+        let mut library = Library::default();
+        let mut pack = library.packs[0].clone();
+        pack.id = "large".into();
+        let card: Card = serde_json::from_str(
+            r#"{"prompt":"question","answer":"yes","true_false":{"statement":"yes","is_true":true,"correction":"yes"}}"#,
+        ).unwrap();
+        pack.cards = (0..2000)
+            .map(|n| Card {
+                id: Some(format!("q_{n}")),
+                ..card.clone()
+            })
+            .collect();
+        library.import(pack.clone(), false).unwrap();
+        library
+            .set_all_answer_modes("large", AnswerMode::TrueFalse)
+            .unwrap();
+        library.settings.excluded_card_ids.insert(
+            "large".into(),
+            (0..2000).step_by(2).map(|n| format!("q_{n}")).collect(),
+        );
+        library.validate().unwrap();
+        pack.cards[0].id = Some("new_question".into());
+        pack.cards[1999].true_false = None;
+        pack.cards.reverse();
+        library.import(pack, true).unwrap();
+        let modes = &library.settings.card_answer_modes["large"];
+        assert_eq!(modes.len(), 1998);
+        assert_eq!(modes["q_1998"], AnswerMode::TrueFalse);
+        assert!(!modes.contains_key("q_0"));
+        assert!(!modes.contains_key("q_1999"));
+        let excluded = &library.settings.excluded_card_ids["large"];
+        assert_eq!(excluded.len(), 1000);
+        assert!(excluded.contains("new_question"));
+        assert!(excluded.contains("q_1998"));
+        assert!(!excluded.contains("q_0"));
+        library.validate().unwrap();
+    }
+
+    #[test]
+    fn failed_reference_validation_never_publishes_staged_content_or_settings() {
+        let mut library = Library::default();
+        let mut pack = library.packs[0].clone();
+        let pack_id = pack.id.clone();
+        let id = pack.cards[0].id.clone().unwrap();
+        library
+            .set_all_answer_modes(&pack_id, AnswerMode::TrueFalse)
+            .unwrap();
+        library.set_card_enabled(&pack_id, &id, false).unwrap();
+        // A legacy pack-wide preference still needs all questions to support it.
+        library
+            .settings
+            .answer_modes
+            .insert(pack_id.clone(), AnswerMode::TrueFalse);
+        library.validate().unwrap();
+        let original = library.clone();
+        pack.cards[0].true_false = None;
+        assert!(
+            library
+                .save_edited_card(
+                    &pack_id,
+                    Some(&id),
+                    pack.cards[0].clone(),
+                    AnswerMode::Input
+                )
+                .is_err()
+        );
+        assert_eq!(library, original);
+        pack.cards.pop();
+        assert!(library.import(pack, true).is_err());
+        assert_eq!(library, original);
+
+        // A rejected deletion must preserve its mode and participation too.
+        library
+            .settings
+            .excluded_card_ids
+            .insert("missing".into(), BTreeSet::new());
+        let before = library.clone();
+        assert!(library.delete_card(&pack_id, &id).is_err());
+        assert_eq!(library, before);
+        let mut next = library.packs[0].clone();
+        next.id = "new".into();
+        assert!(library.import(next, false).is_err());
+        assert_eq!(library, before);
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl App {
             .as_ref()
             .filter(|card| locked && !card.get_card_locked())
             .and_then(|card| self.floating.moved_position(card.window()));
-        let result = self.commit(|library| {
+        let result = self.commit_preferences(|library| {
             library.settings.practice_card_locked = locked;
             if let Some(position) = position {
                 library.settings.set_custom_popup_position(position);
@@ -152,27 +152,29 @@ impl App {
         {
             card.set_card_locked(locked);
         }
-        self.report(result, "");
+        self.report_error(result);
     }
 
-    pub(super) fn set_pause(self: &Rc<Self>, minutes: i32) {
-        let result = self.commit(|library| {
+    pub(super) fn set_pause(self: &Rc<Self>, minutes: i32) -> bool {
+        let result = self.commit_preferences(|library| {
             library.settings.pause =
                 PracticePause::from_minutes(minutes, chrono::Utc::now().timestamp())?;
             Ok(())
         });
-        if result.is_ok() {
+        let saved = result.is_ok();
+        if saved {
             if minutes != 0 {
                 self.close_practice();
             }
             log::info!(target: "try::app", "event=pause_changed minutes={minutes}");
         }
-        self.report(result, "");
+        self.report_error(result);
+        saved
     }
 
-    pub(super) fn set_interval(self: &Rc<Self>, value: i32) {
+    pub(super) fn set_interval(self: &Rc<Self>, value: i32) -> bool {
         let previous = self.library.borrow().settings.interval_minutes;
-        self.set_practice_time(
+        let saved = self.set_practice_time(
             value,
             tr!("出题间隔不能为负数。"),
             |settings, minutes| {
@@ -182,26 +184,27 @@ impl App {
         if self.library.borrow().settings.interval_minutes != previous {
             self.arm_reminder();
         }
+        saved
     }
 
-    pub(super) fn set_feedback(&self, value: i32) {
+    pub(super) fn set_feedback(&self, value: i32) -> bool {
         self.set_practice_time(
             value,
             tr!("停留时间不能为负数。"),
             |settings, seconds| {
                 settings.feedback_seconds = seconds;
             },
-        );
+        )
     }
 
-    pub(super) fn set_knowledge_duration(&self, value: i32) {
+    pub(super) fn set_knowledge_duration(&self, value: i32) -> bool {
         self.set_practice_time(
             value,
             tr!("停留时间不能为负数。"),
             |settings, seconds| {
                 settings.knowledge_seconds = seconds;
             },
-        );
+        )
     }
 
     fn set_practice_time(
@@ -209,10 +212,10 @@ impl App {
         value: i32,
         negative_error: &str,
         update: impl FnOnce(&mut Settings, u32),
-    ) {
-        let result = self.save_library_edit(|library| {
+    ) -> bool {
+        let result = self.save_preferences(|library| {
             update(
-                &mut library.settings,
+                library.settings,
                 u32::try_from(value).map_err(|_| negative_error)?,
             );
             Ok(())
@@ -220,21 +223,23 @@ impl App {
         if let Some(window) = self.main_window.borrow().as_ref() {
             Self::refresh_practice_times(window, &self.library.borrow().settings);
         }
-        match result {
-            Ok(()) => self.report(Ok(()), ""),
-            Err(error) => self.notify(&error, true),
+        if let Err(error) = &result {
+            self.notify(error, true);
         }
+        result.is_ok()
     }
 
     pub(super) fn set_knowledge_mode(self: &Rc<Self>, enabled: bool) {
-        if self.knowledge_only.get() == enabled {
+        // Both the tray and main window can switch to a read-only projection.
+        // Leave a rejected draft editable in its original answer row.
+        if self.knowledge_only() == enabled || !self.commit_quick_draft() {
             return;
         }
-        let result = self.commit(|library| {
+        let result = self.commit_preferences(|library| {
             library.settings.knowledge_only = enabled;
             Ok(())
         });
-        self.report(result, "");
+        self.report_error(result);
     }
 
     pub(super) fn arm_pause_expiry(self: &Rc<Self>) {
@@ -255,7 +260,7 @@ impl App {
                             .pause
                             .expired(chrono::Utc::now().timestamp())
                         {
-                            let result = app.commit(|library| {
+                            let result = app.commit_preferences(|library| {
                                 library.settings.pause = PracticePause::None;
                                 Ok(())
                             });
@@ -264,7 +269,7 @@ impl App {
                             }
                             // A failed cleanup write does not make an expired pause permanent.
                             app.arm_reminder();
-                            app.report(result, "");
+                            app.report_error(result);
                         } else {
                             // Recheck the deadline after a clock adjustment without polling.
                             app.arm_pause_expiry();
@@ -328,36 +333,69 @@ impl App {
             Err(error) => {
                 if let Some(window) = self.main_window.borrow().as_ref() {
                     window.set_quiet_time_dirty(true);
-                    window.set_quiet_time_error(if validate { error.into() } else { "".into() });
+                    // Wait while typing a partial time. Once both fields are
+                    // complete, show range errors without requiring Enter.
+                    let complete = start.len() == 5 && end.len() == 5;
+                    window.set_quiet_time_error(if validate || complete {
+                        error.into()
+                    } else {
+                        "".into()
+                    });
                 }
             }
         }
     }
 
-    fn save_quiet_hours(self: &Rc<Self>, hours: QuietHours) {
-        let window = self
-            .main_window
-            .borrow()
-            .as_ref()
-            .map(ComponentHandle::clone_strong);
-        let same = hours == self.library.borrow().settings.quiet_hours;
-        if let Some(window) = &window {
+    pub(super) fn focus_quiet_draft(&self, window: &MainWindow) {
+        use r#try::reminder_schedule::parse_time;
+
+        // A malformed field takes precedence. For equal times or write
+        // errors, return to the field that differs from the saved range.
+        let end = parse_time(&window.get_quiet_end());
+        let focus_end = parse_time(&window.get_quiet_start()).is_ok()
+            && end.ok() != Some(self.library.borrow().settings.quiet_hours.end_minute);
+        window.invoke_focus_quiet_range(focus_end);
+    }
+
+    pub(super) fn discard_quiet_range(&self) {
+        if let Some(window) = self.main_window.borrow().as_ref()
+            && window.get_quiet_time_dirty()
+        {
+            let quiet = &self.library.borrow().settings.quiet_hours;
+            window.set_quiet_start(format_time(quiet.start_minute).into());
+            window.set_quiet_end(format_time(quiet.end_minute).into());
             window.set_quiet_time_dirty(false);
             window.set_quiet_time_error("".into());
         }
-        if same {
+    }
+
+    fn save_quiet_hours(self: &Rc<Self>, hours: QuietHours) {
+        let previous = self.library.borrow().settings.quiet_hours.clone();
+        if previous == hours {
+            self.discard_quiet_range();
             return;
         }
-        let result = self.commit(|library| {
+        let editing_range = previous.enabled == hours.enabled;
+        let result = self.commit_preferences(|library| {
             library.settings.quiet_hours = hours;
             Ok(())
         });
-        if let Err(error) = &result
-            && let Some(window) = window
-        {
+        let Err(error) = result else {
+            self.discard_quiet_range();
+            return;
+        };
+        // Keep range failures with the editable fields. Reverting the draft
+        // then clears its error without removing unrelated window messages.
+        if editing_range && let Some(window) = self.main_window.borrow().as_ref() {
+            log::warn!(target: "try::app", "event=quiet_range_rejected reason={error}");
             window.set_quiet_time_dirty(true);
-            window.set_quiet_time_error(error.as_str().into());
+            window.set_quiet_time_error(
+                format!("{} {error}", tr!("时间未保存，按 Enter 重试。")).into(),
+            );
+            return;
         }
-        self.report(result, "");
+        // A failed on/off switch preserves any prior draft and must not
+        // create an invisible range when quiet hours are disabled.
+        self.report_error(Err(error));
     }
 }

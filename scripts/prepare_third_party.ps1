@@ -16,7 +16,15 @@ if (-not $taskOutput.StartsWith($taskArtifacts + [IO.Path]::DirectorySeparatorCh
 }
 New-Item -ItemType Directory -Path $taskOutput -Force | Out-Null
 if (-not $MetadataFile -or -not $VersionsFile) {
-    if (Test-Path -LiteralPath (Join-Path $taskRoot 'local_artifacts/cargo_home/registry')) { $env:CARGO_HOME = Join-Path $taskRoot 'local_artifacts/cargo_home' }
+    $taskProjectCache = Join-Path $taskRoot 'local_artifacts/cargo_home'
+    # Match build_windows.ps1 even on a fresh checkout. CI can provide its
+    # own shared cache, and other platforms retain their existing defaults.
+    if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:CARGO_HOME) {
+        if (($IsWindows -and $Targets.Count -eq 1 -and $Targets[0] -eq 'x86_64-pc-windows-msvc') -or
+            (Test-Path -LiteralPath (Join-Path $taskProjectCache 'registry'))) {
+            $env:CARGO_HOME = $taskProjectCache
+        }
+    }
     $taskCargoCommand = Get-Command cargo -ErrorAction SilentlyContinue
     $taskCargo = if ($taskCargoCommand) { $taskCargoCommand.Source } else { $null }
     if (-not $taskCargo -and $env:RUSTUP_HOME) {
@@ -25,6 +33,7 @@ if (-not $MetadataFile -or -not $VersionsFile) {
     if (-not $taskCargo) { throw 'Cargo was not found.' }
     if (-not $MetadataFile) {
         $taskArguments = @('metadata', '--manifest-path', (Join-Path $taskRoot 'Cargo.toml'), '--locked', '--format-version', '1')
+        if ($Targets.Count -eq 1) { $taskArguments += '--filter-platform', $Targets[0] }
         if ($Offline) { $taskArguments += '--offline' }
         $MetadataFile = Join-Path $taskOutput 'dependency_metadata.json'
         & $taskCargo @taskArguments | Set-Content -LiteralPath $MetadataFile -Encoding utf8
@@ -43,6 +52,16 @@ if (-not $MetadataFile -or -not $VersionsFile) {
 }
 $taskMetadata = Get-Content -LiteralPath $MetadataFile -Raw | ConvertFrom-Json
 $taskIncluded = Get-Content -LiteralPath $VersionsFile
+$taskInventoryPath = Join-Path $taskOutput 'inventory.json'
+$taskCachedPackages = @{}
+if ($Offline -and (Test-Path -LiteralPath $taskInventoryPath -PathType Leaf)) {
+    $taskPrior = Get-Content -LiteralPath $taskInventoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($taskPrior.format -eq 'try_third_party_inventory' -and $taskPrior.schema_version -eq 1) {
+        foreach ($taskPriorPackage in $taskPrior.packages) {
+            $taskCachedPackages["$($taskPriorPackage.name) $($taskPriorPackage.version)"] = $taskPriorPackage
+        }
+    }
+}
 $taskTrees = @{}
 $taskRecords = @()
 $taskUnresolved = @()
@@ -82,7 +101,7 @@ foreach ($taskPackage in ($taskMetadata.packages | Where-Object source | Sort-Ob
             [ordered]@{ original_path = 'Cargo.toml.orig'; bundled_path = "$taskKey/upstream_manifest.txt"; sha256 = (Get-FileHash -LiteralPath (Join-Path $taskPackageRoot 'Cargo.toml.orig')).Hash.ToLowerInvariant() }
         )
     }
-    if ($taskTexts.Count -eq 0 -and $FetchUpstream) {
+    if ($taskTexts.Count -eq 0 -and ($Offline -or $FetchUpstream)) {
         $taskVcsPath = Join-Path $taskPackageRoot '.cargo_vcs_info.json'
         if (-not (Test-Path -LiteralPath $taskVcsPath)) { throw "No pinned upstream commit for $taskKey." }
         $taskVcs = Get-Content -LiteralPath $taskVcsPath -Raw | ConvertFrom-Json
@@ -93,6 +112,26 @@ foreach ($taskPackage in ($taskMetadata.packages | Where-Object source | Sort-Ob
         $taskCommit = $taskVcs.git.sha1
         if ($taskCommit -notmatch '^[a-f0-9]{40}$') { throw "No valid upstream commit for $taskKey." }
         $taskTreeKey = "$taskRepository/$taskCommit"
+        if ($Offline) {
+            # Rebuild the package list from Cargo. Reuse only the upstream
+            # documents belonging to this exact crate and pinned revision.
+            $taskPriorPackage = $taskCachedPackages["$($taskPackage.name) $($taskPackage.version)"]
+            foreach ($taskText in $taskPriorPackage.texts) {
+                $taskPath = [IO.Path]::GetFullPath((Join-Path $taskOutput $taskText.bundled_path))
+                if ($taskText.source -cne "https://raw.githubusercontent.com/$taskTreeKey/$($taskText.original_path)" -or
+                    [IO.Path]::GetDirectoryName($taskPath) -ne $taskDestination -or
+                    -not (Test-Path -LiteralPath $taskPath -PathType Leaf) -or
+                    (Get-FileHash -LiteralPath $taskPath).Hash -ne $taskText.sha256) {
+                    throw "Cached upstream notice differs for $taskKey. Prepare a fresh inventory with -FetchUpstream in a new output directory."
+                }
+                $taskTexts += $taskText
+            }
+            if ($taskTexts.Count -eq 0) {
+                throw "Missing cached upstream notice for $taskKey. Prepare the inventory with -FetchUpstream before building offline."
+            }
+        }
+    }
+    if ($taskTexts.Count -eq 0 -and $FetchUpstream -and -not $Offline) {
         if (-not $taskTrees.ContainsKey($taskTreeKey)) {
             $taskTreeCache = Join-Path $taskOutput (('upstream_' + $taskTreeKey -replace '[^a-zA-Z0-9_]', '_') + '.json')
             if (Test-Path -LiteralPath $taskTreeCache) { $taskTrees[$taskTreeKey] = Get-Content -LiteralPath $taskTreeCache -Raw | ConvertFrom-Json }
@@ -159,8 +198,8 @@ $taskInventory = [ordered]@{
     coverage = 'Union of enabled normal and build dependencies for the listed targets. Not a count of linked runtime libraries.'
     unresolved_components = $taskUnresolved; packages = $taskRecords
 }
-[IO.File]::WriteAllText((Join-Path $taskOutput 'inventory.json'), ($taskInventory | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
 # Metadata contains local absolute cache paths and is not a public release file.
 $taskSummary = [ordered]@{ packages = $taskRecords.Count; license_files = ($taskRecords | ForEach-Object { $_.texts.Count } | Measure-Object -Sum).Sum; unresolved = $taskUnresolved; inventory = (Join-Path $taskOutput 'inventory.json') }
 $taskSummary | ConvertTo-Json -Depth 4
 if ($taskUnresolved.Count -ne 0) { throw 'Some dependencies need their upstream license text before public packaging.' }
+[IO.File]::WriteAllText($taskInventoryPath, ($taskInventory | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))

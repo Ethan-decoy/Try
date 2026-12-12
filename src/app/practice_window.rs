@@ -63,54 +63,18 @@ impl App {
             }
             return session.window.show().map_err(|error| error.to_string());
         }
-        let question = if self.knowledge_only.get() {
-            practice::select_question(
-                &self.library.borrow(),
-                self.previous_question.borrow().as_ref(),
-                &mut rand::rng(),
-            )
-        } else {
-            let selected = self.learner.borrow_mut().choose(
-                &self.library.borrow(),
-                self.previous_question.borrow().as_ref(),
-                chrono::Utc::now().timestamp(),
-                &mut rand::rng(),
-            );
-            match selected {
-                Ok(question) => question,
-                Err(error) => {
-                    if origin == PracticeOrigin::Manual {
-                        self.notify(
-                            &tr!("练习记录暂不可用，将使用普通选题：{error}", error = error),
-                            true,
-                        );
-                    } else {
-                        log::warn!(target: "try::app", "event=reminder_learning_fallback reason={error}");
-                    }
-                    practice::select_question(
-                        &self.library.borrow(),
-                        self.previous_question.borrow().as_ref(),
-                        &mut rand::rng(),
-                    )
-                }
-            }
-        }
-        .ok_or(tr!("请先在主窗口开启要练习的题目。"))?;
-        let mode = self
-            .library
-            .borrow()
-            .card_answer_mode(&question.key.pack_id, &question.key.card_id);
-        let prepared = if self.knowledge_only.get() {
-            PreparedQuestion::knowledge(&question.card)
-        } else {
-            PreparedQuestion::new(&question.card, mode, &mut rand::rng())?
-        };
-        // Resolve media before opening a session or recording a review token.
-        let question_image = prepared
-            .prompt_image
-            .as_deref()
-            .map(|id| self.store.media().load(id))
-            .transpose()?;
+        let Draw {
+            question,
+            prepared,
+            image: question_image,
+        } = self.library.draw(
+            self.previous_question.borrow().as_ref(),
+            chrono::Utc::now().timestamp(),
+            &mut rand::rng(),
+            self.store.media(),
+        )?;
+        let mode = prepared.mode;
+        let knowledge_only = prepared.knowledge_only;
         if origin == PracticeOrigin::Manual {
             self.close_main();
         }
@@ -186,8 +150,11 @@ impl App {
             window: window.clone_strong(),
             question,
             prepared,
-            answered: false,
-            awaiting_interaction,
+            phase: if awaiting_interaction {
+                PracticePhase::Waiting
+            } else {
+                PracticePhase::active(knowledge_only)
+            },
             input_guard: None,
             review_token: None,
             answer_cues_seen: mode != AnswerMode::Input,
@@ -206,10 +173,8 @@ impl App {
             && !session.prepared.knowledge_only
             && !awaiting_interaction
         {
-            session.review_token = self.learner.borrow_mut().presented(
-                &session.question,
-                session.prepared.mode,
-                chrono::Utc::now().timestamp(),
+            session.present(
+                &self.library,
                 match origin {
                     PracticeOrigin::Manual => LearningOrigin::Manual,
                     PracticeOrigin::Reminder => LearningOrigin::Reminder,
@@ -247,7 +212,7 @@ impl App {
                 }
                 native_ready.set(true);
                 app.place_practice(session);
-                if !session.awaiting_interaction {
+                if !session.awaiting_interaction() {
                     session.window.invoke_focus_practice();
                 }
                 if origin == PracticeOrigin::Manual
@@ -303,7 +268,7 @@ impl App {
             let practice = self.practice.borrow();
             let Some(session) = practice.as_ref().filter(|session| {
                 session.diagnostic_id == id
-                    && !session.answered
+                    && !session.answered()
                     && !session.prepared.knowledge_only
                     && session.prepared.mode != mode
             }) else {
@@ -312,7 +277,7 @@ impl App {
             let prepared = PreparedQuestion::new(&session.question.card, mode, &mut rand::rng())?;
             (session.question.key.clone(), prepared)
         };
-        self.save_library_edit(|library| {
+        self.save_preferences(|library| {
             library.set_card_answer_mode(&key.pack_id, &key.card_id, mode)
         })?;
         self.close_structured_math_for(true);
@@ -327,6 +292,7 @@ impl App {
             session.prepared = prepared;
             session.input_history.replace(InputHistory::default());
             let window = &session.window;
+            window.set_cued_input(session.cued_input());
             window.set_answer_text("".into());
             window.set_input_error("".into());
             sync_answer_position(session, 0, 0, true);
@@ -389,17 +355,17 @@ impl App {
             log::debug!(target: "try::app",
                 "event=practice_closed card={} answered={} position={:?}",
                 session.diagnostic_id,
-                session.answered,
+                session.answered(),
                 FloatingWindow::position(session.window.window())
             );
             if !session.window.get_card_locked()
                 && let Some(position) = self.floating.moved_position(session.window.window())
             {
-                let result = self.commit(|library| {
+                let result = self.commit_preferences(|library| {
                     library.settings.set_custom_popup_position(position);
                     Ok(())
                 });
-                self.report(result, "");
+                self.report_error(result);
             }
             if !session.window.get_dismissing() {
                 let _ = session.window.hide();

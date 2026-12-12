@@ -112,6 +112,11 @@ export component PracticeMenu inherits Rectangle {
             border-width: 1px; border-color: Theme.border;
             menu-focus := FocusScope {
                 capture-key-pressed(event) => {
+                    // A key already held when the menu opened must not
+                    // activate the first action or advance another page.
+                    if event.repeat && (event.text == Key.Return || event.text == Key.Space || event.text == Key.Escape) {
+                        return accept;
+                    }
                     root.keyboard-used = true;
                     if event.text == Key.Escape {
                         root.cancel(); return accept;

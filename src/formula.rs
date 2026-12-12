@@ -314,6 +314,25 @@ mod tests {
     }
 
     #[test]
+    fn edited_operators_keep_their_bounds_through_display_and_grading() {
+        for tex in [
+            r"\mathop{\lim a}\limits_{n}^{m}x",
+            r"\mathop{\lim a}\nolimits x",
+            r"\mathop{\operatorname{argmax}a}\limits_{y}x",
+        ] {
+            let node = math_editor::from_latex(tex).unwrap();
+            assert_eq!(node.tex(), tex);
+            node.validate().unwrap();
+            let image = render_node(&node, 18, 1.0, (30, 30, 30)).unwrap();
+            assert!(image.width > 0.0 && image.height > 0.0);
+            assert!(crate::math_answer::matches_formula(tex, tex, &[]));
+            assert!(!crate::math_answer::matches_formula("x", tex, &[]));
+        }
+        assert!(validate(r"\mathop{\lim a}").is_err());
+        assert!(validate(r"\mathop{\lim a}\limits_{").is_err());
+    }
+
+    #[test]
     fn component_notation_can_be_saved_and_rendered_without_changing_its_meaning() {
         for (source, expected) in [
             (r"30\degree", "30°"),
