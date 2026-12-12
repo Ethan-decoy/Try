@@ -233,7 +233,7 @@ enum PackMetadata {
 }
 
 impl App {
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub fn new(
         store: Store,
         library: Library,
