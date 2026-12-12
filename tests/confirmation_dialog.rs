@@ -331,9 +331,11 @@ fn centered_deletion_guards_and_available_update_badge() {
     // Small windows, long question prompts and save errors keep the actions on screen.
     adapter.set_size(PhysicalSize::new(720, 480));
     window.set_dark_theme(false);
-    window.set_card_delete_prompt("较长的题目提示与必要条件。".repeat(100).into());
+    // The software renderer may have no CJK font on headless Linux. Both
+    // the wrapping prompt and the red text below need renderable glyphs.
+    window.set_card_delete_prompt("A question with several conditions. ".repeat(27).into());
     window.set_message_is_error(true);
-    window.set_message("无法保存，请重试。".into());
+    window.set_message("Could not save. Please try again.".into());
     window.set_card_delete_pending(true);
     let small = paint(&adapter);
     centered(
@@ -372,7 +374,7 @@ fn centered_deletion_guards_and_available_update_badge() {
     assert!(error_visible(&paint(&adapter)));
     key(&window, &adapter, Key::End);
     assert!(!error_visible(&paint(&adapter)));
-    window.set_message("保存失败，请检查文件是否被占用。".into());
+    window.set_message("Could not save. Check whether the file is in use.".into());
     paint(&adapter);
     assert!(error_visible(&paint(&adapter)));
     assert!(window.get_card_cancel_focused());

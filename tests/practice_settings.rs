@@ -908,6 +908,29 @@ fn long_prompt_keeps_its_opening_visible_and_resumes_typing_at_the_caret() {
     card.hide().unwrap();
 }
 
+fn move_to_line_edge(component: &impl ComponentHandle, adapter: &MinimalSoftwareWindow, edge: Key) {
+    use slint::platform::WindowEvent;
+
+    if !cfg!(target_vendor = "apple") {
+        key(component, adapter, edge);
+        return;
+    }
+    // Apple text fields use Command+Arrow. Slint represents Command as
+    // Control in the platform events injected into the software window.
+    let arrow = match edge {
+        Key::Home => Key::LeftArrow,
+        Key::End => Key::RightArrow,
+        _ => unreachable!("expected Home or End"),
+    };
+    component.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    key(component, adapter, arrow);
+    component.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+}
+
 #[test]
 fn long_plain_answers_keep_the_caret_editable_across_resize_and_paste() {
     use slint::platform::WindowEvent;
@@ -951,13 +974,13 @@ fn long_plain_answers_keep_the_caret_editable_across_resize_and_paste() {
         text.pop();
         assert_eq!(card.get_answer_text(), text.as_str());
     }
-    key(&card, &adapter, Key::Home);
+    move_to_line_edge(&card, &adapter, Key::Home);
     let left = card.get_answer_footer_left() + 13.0;
     check_plain_caret(&card, &adapter, &paint(&adapter), left as usize);
     type_text("前");
     text.insert(0, '前');
     assert_eq!(card.get_answer_text(), text.as_str());
-    key(&card, &adapter, Key::End);
+    move_to_line_edge(&card, &adapter, Key::End);
     check_plain_caret(&card, &adapter, &paint(&adapter), right as usize);
     let paste = "一次输入多字".repeat(12);
     save_preview("long_plain_answer_pasted", &type_text(&paste));
@@ -1526,7 +1549,7 @@ fn precise_time_submits_only_the_complete_integer_draft() {
     let press = |k| key(&main, &adapter, k);
     for draft in ["61", "90", "0", "", "1.5", "1e1", "1234567890"] {
         open_seconds();
-        press(Key::End);
+        move_to_line_edge(&main, &adapter, Key::End);
         press(Key::Backspace);
         type_text(draft);
         press(Key::Return);
@@ -1548,7 +1571,7 @@ fn precise_time_submits_only_the_complete_integer_draft() {
     for draft in ["1450", "2000", "1", "1440"] {
         main.invoke_show_pause_details();
         paint(&adapter);
-        press(Key::End);
+        move_to_line_edge(&main, &adapter, Key::End);
         for _ in 0..3 {
             press(Key::Backspace);
         }
