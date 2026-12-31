@@ -158,41 +158,15 @@ fn native_localization() {
         serde_json::to_vec(&library.packs).unwrap(),
     )
     .unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     let main = main_window(&app);
     main.window()
         .set_size(slint::LogicalSize::new(920.0, 640.0));
     main.set_current_tab(1);
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     localization_phase(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(15), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Localization check failed or timed out"
-    );
+    checks.run(Duration::from_secs(15), "Localization check");
 }
 
 fn settings_phase(checks: Rc<AnswerChecks>, phase: u8) {
@@ -450,36 +424,13 @@ fn native_settings() {
     let profile = tempfile::tempdir_in(&output).unwrap();
     let store = open_regression_profile(profile.path());
     let library = store.load().unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     let _ = app.autostart.replace(Ok(Autostart::isolated(
         profile.path().join("startup_entry"),
     )));
     app.start(false).unwrap();
     main_window(&app).set_current_tab(1);
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     settings_phase(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(20), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(checks.finished.get(), "Settings check failed or timed out");
+    checks.run(Duration::from_secs(20), "Settings check");
 }

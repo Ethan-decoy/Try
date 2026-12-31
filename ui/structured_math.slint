@@ -28,10 +28,6 @@ export global MathInputState {
     in-out property <float> keypad-left;
     in-out property <float> keypad-top;
     in-out property <float> keypad-width;
-    in-out property <float> apply-center-x;
-    in-out property <float> apply-center-y;
-    in-out property <float> cancel-center-x;
-    in-out property <float> cancel-center-y;
     callback committed(string);
     callback key(string, bool, bool, bool) -> bool;
     callback seek(float, float, bool);
@@ -93,7 +89,6 @@ export component StructuredMathSurface inherits Rectangle {
     out property <bool> has-focus: input.has-focus;
     out property <length> canvas-left: root.absolute-position.x + (root.structured ? 12px : 0px) - root.scroll-x * 1px;
     out property <length> canvas-top: root.absolute-position.y + root.image-y;
-    out property <float> canvas-scale: 1;
     private property <bool> cursor-visible: true;
     // The text input must span the full line. Moving a viewport-sized input
     // off the card clips away its focus target, so the next edit is lost.
@@ -304,17 +299,9 @@ export component StructuredMathPad inherits Rectangle {
         if !MathInputState.practice : HorizontalLayout {
             height: 32px; spacing: 8px;
             ToolButton { label: @tr("取消"); name: self.label; font-size: 14px; border-width: 1px; border-color: Theme.border;
-                private property <length> center-x: self.absolute-position.x + self.width / 2;
-                private property <length> center-y: self.absolute-position.y + self.height / 2;
-                changed center-x => { MathInputState.cancel-center-x = self.center-x / 1px; }
-                changed center-y => { MathInputState.cancel-center-y = self.center-y / 1px; }
                 activated => { MathInputState.dismiss(); }
             }
             ToolButton { label: @tr("应用公式"); name: self.label; font-size: 14px; border-width: 1px; border-color: Theme.ink;
-                private property <length> center-x: self.absolute-position.x + self.width / 2;
-                private property <length> center-y: self.absolute-position.y + self.height / 2;
-                changed center-x => { MathInputState.apply-center-x = self.center-x / 1px; }
-                changed center-y => { MathInputState.apply-center-y = self.center-y / 1px; }
                 activated => { MathInputState.apply(); }
             }
         }

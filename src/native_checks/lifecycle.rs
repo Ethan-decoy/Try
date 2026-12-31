@@ -359,8 +359,6 @@ fn native_lifecycle() {
         creation_foreground,
     });
     later(checks.clone(), 0, Duration::from_millis(500));
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(95), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&checks.app, Duration::from_secs(95));
     assert!(checks.finished.get(), "native lifecycle timed out");
 }

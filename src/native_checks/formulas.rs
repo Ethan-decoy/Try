@@ -616,33 +616,11 @@ fn native_structured_math() {
         .set_card_answer_mode("test_pack", &id, AnswerMode::Input)
         .unwrap();
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     structured_math_phase(checks.clone(), Rc::new(Cell::new(0)), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(20), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Structured math integration failed or timed out"
-    );
+    checks.run(Duration::from_secs(20), "Structured math integration");
 }
 
 fn click_structured_formula_button(card: &PracticeWindow) {
@@ -817,33 +795,11 @@ fn native_formula_editing() {
     let mut library = store.load().unwrap();
     library.settings.pause = PracticePause::UntilResumed;
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     formula_editing_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(20), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Formula editing check failed or timed out"
-    );
+    checks.run(Duration::from_secs(20), "Formula editing check");
 }
 
 fn formula_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
@@ -1016,33 +972,11 @@ fn native_formula_answers() {
     library
         .set_card_enabled("test_pack", &card_id, true)
         .unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     formula_answers_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(25), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Formula answers check failed or timed out"
-    );
+    checks.run(Duration::from_secs(25), "Formula answers check");
 }
 
 #[test]
@@ -1073,34 +1007,12 @@ fn check_inline_answers(start_phase: u8) {
     library
         .set_card_enabled("test_pack", &card_id, true)
         .unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     checks.app.show_practice().unwrap();
     inline_answers_phase(checks.clone(), start_phase);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(25), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Inline answers check failed or timed out"
-    );
+    checks.run(Duration::from_secs(25), "Inline answers check");
 }
 
 fn inline_answers_phase(checks: Rc<AnswerChecks>, phase: u8) {
@@ -1429,16 +1341,7 @@ fn authoring_phase(checks: Rc<AnswerChecks>, phase: u8) {
                     );
                     drop(fields);
                     drop(paths);
-                    main.window()
-                        .dispatch_event(WindowEvent::PointerMoved { position });
-                    main.window().dispatch_event(WindowEvent::PointerPressed {
-                        position,
-                        button: PointerEventButton::Left,
-                    });
-                    main.window().dispatch_event(WindowEvent::PointerReleased {
-                        position,
-                        button: PointerEventButton::Left,
-                    });
+                    pointer_click(main.window(), position);
                     assert_eq!(
                         main.get_math_input(),
                         "6",
@@ -1811,31 +1714,9 @@ fn native_math_authoring() {
     let mut library = store.load().unwrap();
     library.settings.pause = PracticePause::UntilResumed;
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     authoring_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Visual math authoring check failed or timed out"
-    );
+    checks.run(Duration::from_secs(30), "Visual math authoring check");
 }

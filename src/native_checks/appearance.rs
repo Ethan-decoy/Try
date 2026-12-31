@@ -454,31 +454,9 @@ fn native_desktop_theme() {
         serde_json::to_vec(&library.packs).unwrap(),
     )
     .unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     desktop_theme_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Desktop appearance check failed or timed out"
-    );
+    checks.run(Duration::from_secs(30), "Desktop appearance check");
 }

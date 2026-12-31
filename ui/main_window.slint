@@ -492,7 +492,6 @@ export component MainWindow inherits DesktopWindow {
     private property <EditorErrorArea> editor-error-area;
     private property <int> editor-error-field: -1;
     changed editor-error => { if root.editor-error == "" { root.reset-editor-error-area(); } }
-    in property <string> editor-preview-error;
     in property <AnswerOption> editor-prompt-preview;
     in property <AnswerOption> editor-answer-preview;
     in property <[AnswerOption]> editor-fields;
@@ -571,8 +570,6 @@ export component MainWindow inherits DesktopWindow {
     out property <length> card-cancel-center-y: card-delete-dialog.cancel-center-y;
     out property <length> delete-confirm-center-x: pack-delete-dialog.confirm-center-x;
     out property <length> delete-confirm-center-y: pack-delete-dialog.confirm-center-y;
-    out property <length> delete-cancel-center-x: pack-delete-dialog.cancel-center-x;
-    out property <length> delete-cancel-center-y: pack-delete-dialog.cancel-center-y;
     out property <length> delete-dialog-left: pack-delete-dialog.panel-left;
     out property <length> delete-dialog-top: pack-delete-dialog.panel-top;
     out property <length> delete-dialog-width: pack-delete-dialog.panel-width;

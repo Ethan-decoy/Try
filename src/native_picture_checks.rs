@@ -1,8 +1,6 @@
 //! Explicit desktop checks use only generated pictures and a temporary profile.
-use super::native_checks::{main_window, practice_window, snapshot};
+use super::native_checks::{main_window, native_app, practice_window, run_with_timeout, snapshot};
 use super::*;
-use slint::winit_030::winit::event_loop::EventLoop;
-use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
 use std::path::PathBuf;
 
 struct PictureChecks {
@@ -416,18 +414,7 @@ fn native_picture_questions() {
     });
     library.packs[0].cards[0].prompt_image = Some(original.id.clone());
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     let checks = Rc::new(PictureChecks {
         app,
@@ -440,8 +427,6 @@ fn native_picture_questions() {
         finished: Cell::new(false),
     });
     phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&checks.app, Duration::from_secs(30));
     assert!(checks.finished.get(), "Native picture checks failed");
 }

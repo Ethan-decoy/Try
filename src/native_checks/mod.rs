@@ -53,6 +53,29 @@ slint::slint! {
     }
 }
 
+pub(super) fn native_app(store: Store, library: Library) -> Rc<App> {
+    let floating = Rc::new(FloatingWindow::new(&library.settings));
+    let hook = floating.clone();
+    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
+    builder.with_any_thread(true);
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .with_winit_event_loop_builder(builder)
+        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
+        .select()
+        .unwrap();
+    App::new(store, library, floating).unwrap()
+}
+
+pub(super) fn run_with_timeout(app: &Rc<App>, timeout: Duration) {
+    // Drop the watchdog when the event loop exits, even if the check finishes early.
+    let watchdog = Timer::default();
+    let app = app.clone();
+    watchdog.start(TimerMode::SingleShot, timeout, move || app.quit());
+    slint::run_event_loop_until_quit().unwrap();
+}
+
 fn change_profile(app: &App, edit: impl FnOnce(&mut Library)) {
     let change = app
         .library
@@ -233,19 +256,7 @@ fn click_option(window: &PracticeWindow, index: usize) {
         window.invoke_option_center_x(index as i32),
         window.invoke_option_center_y(index as i32),
     );
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    window.window().dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Left,
-    });
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerReleased {
-            position,
-            button: PointerEventButton::Left,
-        });
+    pointer_click(window.window(), position);
 }
 
 struct AnswerChecks {
@@ -253,6 +264,23 @@ struct AnswerChecks {
     output: PathBuf,
     finished: Cell<bool>,
     focus_probe: RefCell<Option<FocusProbe>>,
+}
+
+impl AnswerChecks {
+    fn new(app: Rc<App>, output: PathBuf) -> Rc<Self> {
+        Rc::new(Self {
+            app,
+            output,
+            finished: Cell::new(false),
+            focus_probe: RefCell::new(None),
+        })
+    }
+
+    #[track_caller]
+    fn run(&self, timeout: Duration, name: &str) {
+        run_with_timeout(&self.app, timeout);
+        assert!(self.finished.get(), "{name} failed or timed out");
+    }
 }
 
 pub(super) fn main_window(app: &App) -> MainWindow {

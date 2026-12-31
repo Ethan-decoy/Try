@@ -562,18 +562,7 @@ fn native_practice_focus() {
     let store = open_regression_profile(profile.path());
     let library = store.load().unwrap();
     assert!(library.settings.focus_on_reminder);
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let window_hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.reminder_environment.set(|_| true);
     app.start(true).unwrap();
     let mut cursor_before = POINT::default();

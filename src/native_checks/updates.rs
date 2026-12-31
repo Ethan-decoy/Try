@@ -237,18 +237,7 @@ fn native_automatic_updates() {
     library.settings.interface_language = InterfaceLanguage::Chinese;
     store.save(&library).unwrap();
     let original_packs = library.packs.clone();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     AUTOMATIC_UPDATE_FETCHES.store(0, Ordering::SeqCst);
     app.update_fetch.set(automatic_update_fixture);
     app.start(true).unwrap();
@@ -265,13 +254,7 @@ fn native_automatic_updates() {
         original_packs,
     });
     automatic_update_phase(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(45), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&checks.app, Duration::from_secs(45));
     assert!(
         checks.finished.get(),
         "Native automatic update check failed or timed out"
@@ -663,18 +646,7 @@ fn run_update_check(output_name: &str, drive: fn(Rc<UpdateChecks>, u8)) {
     let mut library = store.load().unwrap();
     library.settings.interface_language = InterfaceLanguage::Chinese;
     let original_packs = library.packs.clone();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     main_window(&app)
         .window()
@@ -689,13 +661,7 @@ fn run_update_check(output_name: &str, drive: fn(Rc<UpdateChecks>, u8)) {
         about_geometry: Cell::new(None),
     });
     drive(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(20), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&checks.app, Duration::from_secs(20));
     assert!(
         checks.finished.get(),
         "Native update check failed or timed out"

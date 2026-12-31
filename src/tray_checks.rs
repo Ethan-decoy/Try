@@ -1,7 +1,6 @@
+use super::native_checks::{native_app, run_with_timeout};
 use super::*;
 use chrono::Timelike;
-use slint::winit_030::winit::event_loop::EventLoop;
-use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -548,18 +547,7 @@ fn native_tray_menu() {
         end_minute: (minute + 60) % 1440,
     };
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     slint::platform::update_timers_and_animations();
     let weak = Rc::downgrade(&app);
@@ -581,12 +569,6 @@ fn native_tray_menu() {
         old_practice: RefCell::new(None),
     });
     phase(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(30), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&checks.app, Duration::from_secs(30));
     assert!(checks.finished.get(), "Tray check failed or timed out");
 }

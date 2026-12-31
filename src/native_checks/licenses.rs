@@ -1,14 +1,12 @@
 //! Explicit native checks for licenses.
 use super::*;
 
-#[cfg(feature = "distribution")]
 struct LicenseChecks {
     app: Rc<App>,
     output: PathBuf,
     finished: Cell<bool>,
 }
 
-#[cfg(feature = "distribution")]
 fn assert_notice_panel(main: &MainWindow, visible: bool) {
     let buffer = main.window().take_snapshot().unwrap();
     let scale = main.window().scale_factor();
@@ -34,7 +32,6 @@ fn assert_notice_panel(main: &MainWindow, visible: bool) {
     );
 }
 
-#[cfg(feature = "distribution")]
 fn click_notices(main: &MainWindow) {
     pointer_click(
         main.window(),
@@ -45,7 +42,6 @@ fn click_notices(main: &MainWindow) {
     );
 }
 
-#[cfg(feature = "distribution")]
 fn license_phase(checks: Rc<LicenseChecks>, phase: u8) {
     Timer::single_shot(Duration::from_millis(350), move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -151,7 +147,6 @@ fn license_phase(checks: Rc<LicenseChecks>, phase: u8) {
     });
 }
 
-#[cfg(feature = "distribution")]
 #[test]
 #[ignore = "opens compact third-party notices using an isolated profile"]
 fn native_licenses() {
@@ -170,18 +165,7 @@ fn native_licenses() {
     let store = open_regression_profile(profile.path());
     let mut library = store.load().unwrap();
     library.settings.interface_language = InterfaceLanguage::Chinese;
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     let checks = Rc::new(LicenseChecks {
         app,
@@ -189,12 +173,6 @@ fn native_licenses() {
         finished: Cell::new(false),
     });
     license_phase(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(12), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&checks.app, Duration::from_secs(12));
     assert!(checks.finished.get(), "License check failed or timed out");
 }

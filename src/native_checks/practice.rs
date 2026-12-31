@@ -131,33 +131,11 @@ fn native_starter_packs() {
     library.settings.pause = PracticePause::UntilResumed;
     library.settings.interface_language = InterfaceLanguage::Chinese;
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     starter_packs_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(20), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Starter pack check failed or timed out"
-    );
+    checks.run(Duration::from_secs(20), "Starter pack check");
 }
 
 fn practice_text_phase(checks: Rc<AnswerChecks>, case: u8, stage: u8) {
@@ -300,30 +278,11 @@ fn native_practice_text_layout() {
     card.answer_latex = None;
     card.aliases.clear();
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     practice_text_phase(checks.clone(), 0, 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(checks.finished.get(), "Native practice text layout failed");
+    checks.run(Duration::from_secs(30), "Native practice text layout");
 }
 
 #[test]
@@ -343,19 +302,7 @@ fn native_reminder_resize() {
     library.packs[0].cards.truncate(1);
     store.save(&library).unwrap();
 
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.reminder_environment.set(|_| true);
     app.wait_for_reminder(chrono::Local::now() + chrono::Duration::milliseconds(50));
     let finished = Rc::new(Cell::new(false));
@@ -709,33 +656,11 @@ fn native_answer_modes() {
     library.settings.pause = PracticePause::UntilResumed;
     library.settings.feedback_seconds = 2;
     library.settings.knowledge_seconds = 2;
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let window_hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     answer_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Answer mode check failed or timed out"
-    );
+    checks.run(Duration::from_secs(30), "Answer mode check");
 }
 
 #[test]
@@ -752,18 +677,7 @@ fn native_adaptive_practice() {
     let mut library = store.load().unwrap();
     library.settings.pause = PracticePause::UntilResumed;
     library.settings.remember_position = false;
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let window_hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     let finished = Rc::new(Cell::new(false));
     let completed = finished.clone();
@@ -828,9 +742,7 @@ fn native_adaptive_practice() {
         }
         active.quit();
     });
-    let watchdog = app.clone();
-    Timer::single_shot(Duration::from_secs(15), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
+    run_with_timeout(&app, Duration::from_secs(15));
     assert!(
         finished.get(),
         "Native adaptive-practice check failed or timed out"

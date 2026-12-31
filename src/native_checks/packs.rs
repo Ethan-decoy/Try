@@ -30,16 +30,7 @@ fn click_matrix(main: &MainWindow, row: Option<usize>, mode: usize) {
             },
         ),
     );
-    main.window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    main.window().dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Left,
-    });
-    main.window().dispatch_event(WindowEvent::PointerReleased {
-        position,
-        button: PointerEventButton::Left,
-    });
+    pointer_click(main.window(), position);
     // A menu opens on the current selection, so navigate from that value.
     let current = row
         .map_or(main.get_uniform_answer_mode(), |row| {
@@ -81,16 +72,7 @@ fn management_phase(checks: Rc<AnswerChecks>, phase: u8) {
                         main.get_question_area_left() + 18.0,
                         main.get_question_area_top() + 2.0 * 58.0 + 29.0,
                     );
-                    main.window()
-                        .dispatch_event(WindowEvent::PointerMoved { position });
-                    main.window().dispatch_event(WindowEvent::PointerPressed {
-                        position,
-                        button: PointerEventButton::Left,
-                    });
-                    main.window().dispatch_event(WindowEvent::PointerReleased {
-                        position,
-                        button: PointerEventButton::Left,
-                    });
+                    pointer_click(main.window(), position);
                     assert_eq!(app.store.load().unwrap().enabled_card_count(), 1);
                     assert!(main.get_selection_partial());
                     assert!(!main.get_selected_enabled());
@@ -530,33 +512,11 @@ fn native_question_management() {
     library.settings.pause = PracticePause::UntilResumed;
     library.settings.feedback_seconds = 2;
     library.settings.knowledge_seconds = 2;
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let window_hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     management_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Question management check failed or timed out"
-    );
+    checks.run(Duration::from_secs(30), "Question management check");
 }
 
 fn question_outline_pixels(main: &MainWindow) -> usize {
@@ -691,33 +651,14 @@ fn native_question_focus() {
     let store = open_regression_profile(profile.path());
     let mut library = store.load().unwrap();
     library.settings.pause = PracticePause::UntilResumed;
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     main_window(&app)
         .window()
         .set_size(slint::LogicalSize::new(820.0, 560.0));
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     question_focus_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(15), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(checks.finished.get(), "Question focus check failed");
+    checks.run(Duration::from_secs(15), "Question focus check");
 }
 
 fn click_card_delete(main: &MainWindow, confirm: bool) {
@@ -941,34 +882,15 @@ fn native_question_deletion() {
     library.settings.pause = PracticePause::UntilResumed;
     Store::export_pack(&profile.path().join("original.json"), &original).unwrap();
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
     app.previous_question.replace(Some(QuestionKey {
         pack_id: original.id,
         card_id: first,
     }));
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     question_deletion_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(30), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(checks.finished.get(), "Question deletion check failed");
+    checks.run(Duration::from_secs(30), "Question deletion check");
 }
 
 fn click_pack(main: &MainWindow, row: usize, toggle: bool) {
@@ -1200,33 +1122,11 @@ fn native_pack_deletion() {
     library.settings.pause = PracticePause::UntilResumed;
     library.settings.interface_language = InterfaceLanguage::Chinese;
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let window_hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     deletion_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(20), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Pack deletion check failed or timed out"
-    );
+    checks.run(Duration::from_secs(20), "Pack deletion check");
 }
 
 fn multi_pack_phase(checks: Rc<AnswerChecks>, phase: u8) {
@@ -1373,33 +1273,11 @@ fn native_multi_pack_participation() {
         .unwrap();
     library.settings.pause = PracticePause::UntilResumed;
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let window_hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| window_hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     multi_pack_phase(checks.clone(), 0);
-    let watchdog = checks.app.clone();
-    Timer::single_shot(Duration::from_secs(10), move || watchdog.quit());
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Multi-pack check failed or timed out"
-    );
+    checks.run(Duration::from_secs(10), "Multi-pack check");
 }
 
 fn quick_answer_point(
@@ -1421,16 +1299,7 @@ fn quick_answer_point(
 
 fn click_quick_answer(main: &MainWindow, row: usize, offset: Option<f32>) {
     let position = quick_answer_point(main, row, offset);
-    main.window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    main.window().dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Left,
-    });
-    main.window().dispatch_event(WindowEvent::PointerReleased {
-        position,
-        button: PointerEventButton::Left,
-    });
+    pointer_click(main.window(), position);
 }
 
 fn replace_quick_input(main: &MainWindow, input: &str) {
@@ -1669,37 +1538,11 @@ fn native_quick_answers() {
         .set_card_answer_mode(&pack_id, &truth_id, AnswerMode::TrueFalse)
         .unwrap();
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     quick_answers_phase(checks.clone(), 0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(20), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Quick answer check failed or timed out"
-    );
+    checks.run(Duration::from_secs(20), "Quick answer check");
 }
 
 fn pack_tags_phase(checks: Rc<AnswerChecks>, phase: u8, hidden_height: f32) {
@@ -1895,35 +1738,9 @@ fn native_pack_tags() {
     library.settings.feedback_seconds = 30;
     library.settings.knowledge_seconds = 30;
     store.save(&library).unwrap();
-    let floating = Rc::new(FloatingWindow::new(&library.settings));
-    let hook = floating.clone();
-    let mut builder = EventLoop::<slint::winit_030::SlintEvent>::with_user_event();
-    builder.with_any_thread(true);
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_event_loop_builder(builder)
-        .with_winit_window_attributes_hook(move |attributes| hook.attributes(attributes))
-        .select()
-        .unwrap();
-    let app = App::new(store, library, floating).unwrap();
+    let app = native_app(store, library);
     app.start(false).unwrap();
-    let checks = Rc::new(AnswerChecks {
-        app,
-        output,
-        finished: Cell::new(false),
-        focus_probe: RefCell::new(None),
-    });
+    let checks = AnswerChecks::new(app, output);
     pack_tags_phase(checks.clone(), 0, 0.0);
-    let watchdog = Rc::downgrade(&checks.app);
-    Timer::single_shot(Duration::from_secs(20), move || {
-        if let Some(app) = watchdog.upgrade() {
-            app.quit();
-        }
-    });
-    slint::run_event_loop_until_quit().unwrap();
-    assert!(
-        checks.finished.get(),
-        "Knowledge-pack tag check failed or timed out"
-    );
+    checks.run(Duration::from_secs(20), "Knowledge-pack tag check");
 }
