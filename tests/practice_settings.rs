@@ -1995,13 +1995,15 @@ fn choice_feedback_shows_the_answer_independently_of_either_wrong_choice() {
     card.set_answer_mode(1);
     card.set_pack_tag("英语词汇".into());
     card.set_prompt("hesitate".into());
-    card.set_standard_answer("犹豫".into());
-    card.set_options(text_options(["催促", "犹豫", "同意"]));
+    // Both the distractors and the answer must paint distinct glyphs on
+    // headless runners without CJK fonts. Keep the Chinese feedback labels.
+    card.set_standard_answer("pause".into());
+    card.set_options(text_options(["rush", "pause", "agree"]));
     card.set_correct_option(1);
     card.show().unwrap();
     adapter.set_size(PhysicalSize::new(320, 288));
     save_preview("practice_choice", &paint(&adapter));
-    assert!(has_accessible_label(&card, "催促"));
+    assert!(has_accessible_label(&card, "rush"));
     let weak = card.as_weak();
     card.on_choose_answer(move |index| {
         let card = weak.unwrap();
@@ -2028,9 +2030,9 @@ fn choice_feedback_shows_the_answer_independently_of_either_wrong_choice() {
         first.as_bytes() == second.as_bytes(),
         "the missed choice is visible"
     );
-    assert!(!has_accessible_label(&card, "催促"));
-    assert!(!has_accessible_label(&card, "同意"));
-    assert!(has_accessible_label(&card, "答错了 · 正确答案 · 犹豫"));
+    assert!(!has_accessible_label(&card, "rush"));
+    assert!(!has_accessible_label(&card, "agree"));
+    assert!(has_accessible_label(&card, "答错了 · 正确答案 · pause"));
     click(&card, &adapter, x, y);
     assert_eq!(card.get_selected_option(), 2);
     card.set_options(ModelRc::default());
@@ -2038,7 +2040,7 @@ fn choice_feedback_shows_the_answer_independently_of_either_wrong_choice() {
         second.as_bytes() == paint(&adapter).as_bytes(),
         "the distractors are visible"
     );
-    card.set_standard_answer("另一个答案".into());
+    card.set_standard_answer("wait".into());
     assert!(
         second.as_bytes() != paint(&adapter).as_bytes(),
         "the answer is missing"
