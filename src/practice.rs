@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn true_false_uses_only_declared_truth_and_symbol_feedback() {
+    fn true_false_uses_the_declared_truth_and_preserves_the_symbol_for_reports() {
         let library = crate::test_fixtures::regression_library();
         let mut rng = StdRng::seed_from_u64(41);
         let mut truths = std::collections::HashSet::new();

@@ -112,9 +112,13 @@ impl Node {
                 let index = *next;
                 *next += 1;
                 let paint = Leaf::paint(index);
-                // Native UI text supplies CJK glyphs. An ASCII measuring run
-                // reserves space in the math layout, then becomes transparent.
-                let measured = if self.is_text() {
+                // SMI can export upright math labels as text. Use the math
+                // font's actual advances for Latin letters and digits so that
+                // nearby scripts follow the ink. Keep native overlays for CJK.
+                let native = self.is_text()
+                    && (self.value.is_empty()
+                        || !self.value.bytes().all(|c| c.is_ascii_alphanumeric()));
+                let measured = if native {
                     format!("\\text{{{}}}", Leaf::text_placeholder(&self.value))
                 } else {
                     raw
@@ -122,7 +126,7 @@ impl Node {
                 leaves.push(Leaf {
                     path: path.clone(),
                     paint,
-                    text: self.is_text().then(|| self.value.clone()),
+                    text: native.then(|| self.value.clone()),
                 });
                 return format!(
                     "{{\\color[RGB]{{{},{},{}}}{{{measured}}}}}",

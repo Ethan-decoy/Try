@@ -60,6 +60,7 @@ export component FormulaLabel inherits Rectangle {
     in property <float> formula-height;
     in property <[NativeText]> texts;
     in property <length> font-size: 26px;
+    in property <int> font-weight: 400;
     in property <color> ink: Theme.ink;
     in property <bool> align-left: false;
     in property <float> max-scale: 1;
@@ -103,6 +104,7 @@ export component FormulaLabel inherits Rectangle {
         visible: root.formula-width <= 0 && !root.truth-symbol;
         text: root.fallback;
         font-size: root.font-size;
+        font-weight: root.font-weight;
         color: root.ink;
         width: parent.width;
         height: parent.height;

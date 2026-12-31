@@ -86,6 +86,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roman_labels_keep_their_scripts_close_at_practice_sizes() {
+        for size in [15, 18] {
+            let em = f32::from(size) * 96.0 / 72.0;
+            for scale in [1.0, 1.5, 2.0] {
+                let rendered = render(r"\mathrm{sp}^{3}", size, scale, (30, 30, 30)).unwrap();
+                // Two lowercase letters and their superscript fit within two em.
+                // Reserving two capital M placeholders puts the exponent too far away.
+                assert!(
+                    rendered.width < 2.0 * em,
+                    "width {} at {size}pt",
+                    rendered.width
+                );
+                assert_eq!(rendered.regions.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn pending_log_argument_preserves_native_text_in_the_preview() {
         let mut editor = slint_math_input::Editor::new();
         editor.import_latex(r"\text{底数}").unwrap();

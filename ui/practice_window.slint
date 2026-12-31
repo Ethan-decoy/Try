@@ -8,8 +8,7 @@ import { IconButton } from "controls.slint";
 
 component AnswerRipple inherits Rectangle {
     in property <float> progress: 1;
-    in property <length> distance: 9px;
-    private property <length> outset: Theme.spatial-motion ? root.distance * root.progress : 0px;
+    private property <length> outset: Theme.spatial-motion ? 9px * root.progress : 0px;
     visible: Theme.tint-duration > 0ms && root.progress < 1;
     Rectangle {
         x: -root.outset; y: -root.outset;
@@ -39,10 +38,6 @@ component AnswerTile inherits Rectangle {
     in property <AnswerOption> option;
     in property <bool> symbol-only;
     in property <image> symbol;
-    in property <bool> enabled: true;
-    in property <int> feedback: 0;
-    in property <float> confirmation: 1;
-    in property <length> correction-offset;
     callback activated();
     callback focus-changed(bool);
     callback tabbed-to();
@@ -50,28 +45,23 @@ component AnswerTile inherits Rectangle {
     min-width: 0px;
     horizontal-stretch: 1;
     border-radius: 7px;
-    border-width: root.feedback == 1 ? 2px : root.enabled ? 1px : 0px;
-    border-color: root.feedback == 1 ? Theme.correct-ink : tile-focus.has-focus ? Theme.focus : Theme.control-border;
-    background: root.feedback == 1 ? Theme.correct-soft : root.feedback == 2 ? Theme.wrong-soft
-        : !root.enabled ? transparent : tile-touch.has-hover ? Theme.hover : Theme.soft;
-    animate background { duration: root.enabled ? 0ms : Theme.tint-duration; easing: ease-out; }
-    private property <color> label-ink: root.feedback == 1 ? Theme.correct-ink : root.feedback == 2 ? Theme.wrong-ink
-        : root.enabled ? Theme.ink : Theme.muted;
+    border-width: 1px;
+    border-color: tile-focus.has-focus ? Theme.focus : Theme.control-border;
+    background: tile-touch.has-hover ? Theme.hover : Theme.soft;
     accessible-role: button;
     accessible-label: root.option.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.activated(); } }
+    accessible-action-default => { root.activated(); }
     Image {
         visible: root.symbol-only;
         source: root.symbol;
         width: 24px; height: 24px;
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 + root.correction-offset;
-        colorize: root.label-ink;
+        y: (parent.height - self.height) / 2;
+        colorize: Theme.ink;
     }
     FormulaLabel {
         visible: !root.symbol-only;
-        x: 8px; y: 8px + root.correction-offset;
+        x: 8px; y: 8px;
         width: parent.width - 16px;
         height: parent.height - 16px;
         fallback: root.option.label;
@@ -80,11 +70,8 @@ component AnswerTile inherits Rectangle {
         formula-height: root.option.formula-height;
         texts: root.option.texts;
         font-size: 20px;
-        ink: root.label-ink;
     }
-    AnswerRipple { distance: 5px; progress: root.confirmation; }
     tile-focus := FocusScope {
-        enabled: root.enabled;
         focus-changed-event => { root.focus-changed(self.has-focus); }
         focus-gained(reason) => {
             if reason == FocusReason.tab-navigation { root.tabbed-to(); }
@@ -98,7 +85,6 @@ component AnswerTile inherits Rectangle {
         }
     }
     tile-touch := TouchArea {
-        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { tile-focus.focus(); root.activated(); }
     }
@@ -171,7 +157,10 @@ export component PracticeWindow inherits Window {
     in property <bool> show-practice-hints: true;
     in property <bool> tag-on-right;
     out property <bool> pack-tag-visible: root.show-pack-tags && root.pack-tag != "";
-    private property <length> tag-space: root.pack-tag-visible ? 26px : 0px;
+    // Reserve the verdict line up front for picture-only choices, even with
+    // pack tags off. Grading should not crop or shrink the picture.
+    private property <length> header-space: root.pack-tag-visible || root.choice-feedback
+        || (root.answer-mode == 1 && !root.has-prompt && !root.knowledge-only) ? 26px : 0px;
     out property <length> pack-tag-left: tag-badge.x;
     out property <length> pack-tag-width: tag-badge.width;
     private property <length> content-column-width: clamp(root.width - 48px, 0px, 480px);
@@ -182,17 +171,26 @@ export component PracticeWindow inherits Window {
         ? 64px + (root.standard-answer != "" ? 24px + 32px : 0px)
         : 24px + 18px + 20px + (root.answer-mode == 0 && root.formula-input-allowed ? 64px : 48px) + root.default-footer-height;
     private property <length> picture-limit: root.has-prompt || root.card-height <= 0px ? 220px
-        : clamp(root.card-height - root.tag-space - root.picture-reserved-space, 96px, 220px);
+        : clamp(root.card-height - root.header-space - root.picture-reserved-space, 96px, 220px);
     private property <length> picture-height: root.question-image-width > 0 ? min(root.picture-limit, root.content-column-width * root.question-image-height / root.question-image-width) : 0px;
-    private property <length> practice-content-height: (root.has-prompt ? max(48px, practice-prompt.preferred-height) : 0px) + root.picture-height + (root.has-prompt && root.question-image-width > 0 ? 14px : 0px) + 20px + root.answer-row-height + root.answer-footer-height;
+    private property <length> answer-gap: root.choice-feedback ? 12px : 20px;
+    private property <length> practice-content-height: (root.has-prompt ? max(48px, practice-prompt.preferred-height) : 0px)
+        + root.picture-height + (root.has-prompt && root.question-image-width > 0 ? 14px : 0px)
+        + root.answer-gap + root.answer-row-height + root.answer-footer-height;
     private property <length> knowledge-content-height: (root.has-prompt ? max(48px, knowledge-prompt.preferred-height) + 32px : 0px) + root.picture-height + (root.has-prompt && root.question-image-width > 0 ? 16px : 0px) + (root.standard-answer != "" ? 24px + max(32px, knowledge-answer.preferred-height) : 0px);
-    private property <length> practice-bottom-inset: root.feedback == 2 ? 36px : 18px;
+    private property <length> practice-bottom-inset: root.feedback == 2 || root.choice-feedback ? 36px : 18px;
     // If the answer itself needs scrolling, keep the success label with the
     // other fixed card controls so it cannot get cut in half at the fold.
-    private property <bool> pinned-confirmation: root.feedback == 1
+    private property <bool> pinned-confirmation: root.feedback == 1 && root.answer-mode == 0
         && root.answer-row-height + answer-hint.y + answer-hint.height > root.height - practice-scroll.y - root.practice-bottom-inset;
-    private property <bool> inline-confirmation: root.feedback == 1 && !root.pinned-confirmation;
+    private property <bool> inline-confirmation: root.feedback == 1 && root.answer-mode == 0 && !root.pinned-confirmation;
     private property <bool> corrected-input: root.feedback == 2 && root.answer-mode == 0;
+    private property <bool> choice-feedback: !root.knowledge-only && root.answer-mode != 0 && root.feedback != 0;
+    private property <bool> judgment-feedback: root.choice-feedback && root.answer-mode == 2;
+    private property <string> verdict: root.feedback == 1 ? @tr("答对了") : @tr("答错了");
+    // A correct response to a false statement must still read "false".
+    private property <string> conclusion: root.correct-option == 0 ? @tr("原句正确") : @tr("原句有误");
+    private property <length> answer-caption-height: root.choice-feedback && !root.judgment-feedback ? 18px : 0px;
     in property <bool> learning-unavailable;
     in property <bool> cued-input;
     private property <string> validation-message: root.feedback != 0 ? ""
@@ -205,12 +203,12 @@ export component PracticeWindow inherits Window {
     // Keep the answer anchored while its confirmation expands on a bottom-docked card.
     private property <length> answer-footer-height: MathInputState.open && MathInputState.keypad-expanded ? root.structured-pad-height + 13px + root.note-space
         : root.corrected-input ? attempt-line.height + 4px
-        : root.feedback == 2 ? 20px
+        : root.choice-feedback ? 4px
         : root.progress-note != "" ? 13px + root.note-space + answer-hint.height + 8px
         : root.default-footer-height;
     private property <length> desired-height: min(560px, (root.knowledge-only
         ? max(230px, root.knowledge-content-height + 64px)
-        : max(200px, root.practice-content-height + 24px + root.practice-bottom-inset)) + root.tag-space);
+        : max(200px, root.practice-content-height + 24px + root.practice-bottom-inset)) + root.header-space);
     private property <length> target-height: clamp(root.card-height > 0px ? root.card-height : root.desired-height, root.min-card-height, root.max-card-height);
     preferred-height: root.target-height;
     min-height: root.fixed-size ? root.target-height : root.min-card-height;
@@ -333,16 +331,19 @@ export component PracticeWindow inherits Window {
     out property <bool> formula-control-focused: root.accepts-text-answer && MathInputState.open
         && !answer-input.has-focus && !card-focus.has-focus;
     in property <[AnswerOption]> options;
+    // Remove labels from the measuring items as well as the buttons. The
+    // original model remains available for a problem report and DPI changes.
+    private property <[AnswerOption]> active-options: root.answer-mode != 0 && root.feedback == 0 ? root.options : [];
     in property <int> selected-option: -1;
     in property <int> correct-option: -1;
     private property <int> focused-option: -1;
     private property <length> column-width: (root.content-column-width - 8px * (root.options.length - 1)) / max(1, root.options.length);
-    out property <bool> stacked-options: root.answer-mode == 1 && option-widths.preferred-width + 16px > root.column-width;
+    out property <bool> stacked-options: root.answer-mode == 1 && root.feedback == 0 && option-widths.preferred-width + 16px > root.column-width;
     private property <length> option-width: root.stacked-options ? root.content-column-width : root.column-width;
     // Multiple choice always has three entries. Judgment always shares a row.
-    first-option := OptionMeasure { options: root.options; index: 0; width: root.option-width - 16px; }
-    second-option := OptionMeasure { options: root.options; index: 1; width: root.option-width - 16px; }
-    third-option := OptionMeasure { options: root.options; index: 2; width: root.option-width - 16px; }
+    first-option := OptionMeasure { options: root.active-options; index: 0; width: root.option-width - 16px; }
+    second-option := OptionMeasure { options: root.active-options; index: 1; width: root.option-width - 16px; }
+    third-option := OptionMeasure { options: root.active-options; index: 2; width: root.option-width - 16px; }
     pure function option-height(index: int) -> length {
         if !root.stacked-options { return max(first-option.height, second-option.height, third-option.height); }
         return index == 0 ? first-option.height : index == 1 ? second-option.height : third-option.height;
@@ -364,7 +365,7 @@ export component PracticeWindow inherits Window {
     // focused tile, keep paging and number shortcuts on the card instead.
     function release-hidden-option() {
         let index = root.focused-option;
-        if index < 0 || index >= root.options.length { return; }
+        if index < 0 || index >= root.active-options.length { return; }
         let center = root.option-center-y(index) - practice-scroll.absolute-position.y;
         let half = root.option-height(index) / 2;
         if center + half <= 0px || center - half >= practice-scroll.visible-height {
@@ -372,7 +373,8 @@ export component PracticeWindow inherits Window {
         }
     }
     changed content-scroll-y => { root.release-hidden-option(); }
-    out property <length> answer-row-height: root.corrected-input ? max(48px, standard-label.preferred-height + 12px)
+    out property <length> answer-row-height: root.choice-feedback ? root.answer-caption-height + max(44px, standard-label.preferred-height + 12px)
+        : root.corrected-input ? max(48px, standard-label.preferred-height + 12px)
         : root.feedback == 1 && root.answer-mode == 0 ? max(48px, accepted-label.preferred-height + 16px)
         : MathInputState.open ? max(64px, min(112px, MathInputState.formula.content-height * 1px + 20px))
         : root.answer-mode == 0 ? max(48px, min(144px, root.input-preview.formula-height * 1px + 20px))
@@ -384,7 +386,6 @@ export component PracticeWindow inherits Window {
     out property <bool> input-math-mode: MathInputState.open;
     out property <length> input-canvas-left: answer-input.canvas-left;
     out property <length> input-canvas-top: answer-input.canvas-top;
-    out property <float> input-canvas-scale: answer-input.canvas-scale;
     out property <length> formula-button-center-x: formula-toggle.absolute-position.x + formula-toggle.width / 2;
     out property <length> formula-button-center-y: formula-toggle.absolute-position.y + formula-toggle.height / 2;
     in property <string> input-error;
@@ -467,7 +468,6 @@ export component PracticeWindow inherits Window {
         }
     }
     private property <length> row-top: root.answer-footer-top - practice-scroll.absolute-position.y - root.answer-row-height;
-    private property <int> feedback-index: root.feedback == 1 ? root.selected-option : root.correct-option;
     function reveal-option(index: int) {
         let top = root.row-top + root.option-top(index);
         practice-scroll.reveal-region(top, top + min(practice-scroll.visible-height, root.option-height(index)));
@@ -477,31 +477,16 @@ export component PracticeWindow inherits Window {
     function reveal-feedback() {
         let viewport = practice-scroll.visible-height;
         let top = root.row-top;
-        let index = root.feedback-index;
-        if root.stacked-options && root.answer-row-height > viewport && index >= 0 {
-            let start = top + root.option-top(index);
-            if root.feedback == 2 && root.selected-option >= 0 {
-                let selected = top + root.option-top(root.selected-option);
-                let first = min(start, selected);
-                let end = max(start + root.option-height(index), selected + root.option-height(root.selected-option));
-                if end - first <= viewport {
-                    practice-scroll.reveal-region(first, end);
-                    return;
-                }
-            }
-            root.reveal-option(index);
-        } else {
-            let extra = root.corrected-input ? attempt-line.height
-                : root.inline-confirmation ? answer-hint.y + answer-hint.height : 0px;
-            practice-scroll.reveal-region(top, top + min(viewport, root.answer-row-height + extra));
-        }
+        let extra = root.corrected-input ? attempt-line.height
+            : root.inline-confirmation ? answer-hint.y + answer-hint.height : 0px;
+        practice-scroll.reveal-region(top, top + min(viewport, root.answer-row-height + extra));
     }
     // Reflow can move a visible answer below the fold. Remember what was
     // visible before a manual resize so rereading the cue stays undisturbed.
     private property <bool> resizing-at-answer;
     changed resizing => {
         if root.resizing {
-            let top = root.row-top + (root.feedback-index >= 0 ? root.option-top(root.feedback-index) : 0px);
+            let top = root.row-top;
             let editing = root.accepts-text-answer && (root.answer-text != "" || root.validation-message != ""
                 || (MathInputState.open && (MathInputState.formula.has-content || MathInputState.keypad-expanded)));
             root.resizing-at-answer = !root.knowledge-only && (root.feedback != 0 || editing)
@@ -519,7 +504,7 @@ export component PracticeWindow inherits Window {
     option-widths := VerticalLayout {
         // These measurements must not contribute to the window's own size.
         x: 0px; visible: false;
-        for option in root.options : Text {
+        for option in root.active-options : Text {
             text: option.formula-width > 0 ? "" : option.label; font-size: 20px;
             min-width: option.formula-width * 1px;
         }
@@ -528,9 +513,10 @@ export component PracticeWindow inherits Window {
     Rectangle {
         width: 1px; height: 1px;
         accessible-role: text; accessible-live-region: polite;
-        accessible-label: root.feedback == 1 ? @tr("答对了") : root.feedback == 2
-            ? @tr("正确答案") + " · " + (root.answer-mode == 2 && root.correct-option >= 0
-                ? root.options[root.correct-option].label : root.standard-answer) : "";
+        accessible-label: root.choice-feedback ? root.verdict + " · "
+            + (root.judgment-feedback ? root.conclusion : @tr("正确答案") + " · " + root.standard-answer)
+            : root.feedback == 1 ? root.verdict
+            : root.feedback == 2 ? @tr("正确答案") + " · " + root.standard-answer : "";
     }
     card-focus := FocusScope {
         capture-key-pressed(event) => {
@@ -587,10 +573,17 @@ export component PracticeWindow inherits Window {
             Text { width: parent.width; height: parent.height; text: root.pack-tag; color: Theme.muted; font-size: 11px; overflow: elide; vertical-alignment: center; }
             Tooltip { text: @markdown("\{root.pack-tag}"); }
         }
+        if root.choice-feedback : Text {
+            x: root.tag-on-right ? 24px : root.width - 24px - self.width;
+            y: 16px; height: 21px; width: self.preferred-width;
+            text: root.verdict; font-size: 14px; font-weight: 600;
+            color: root.feedback == 1 ? Theme.correct-ink : Theme.wrong-ink;
+            vertical-alignment: center;
+        }
         knowledge-scroll := CardContentScroll {
             visible: root.knowledge-only;
-            x: 24px; y: 24px + root.tag-space;
-            width: parent.width - 36px; height: parent.height - 64px - root.tag-space;
+            x: 24px; y: 24px + root.header-space;
+            width: parent.width - 36px; height: parent.height - 64px - root.header-space;
             natural-height: root.knowledge-content-height;
             VerticalLayout {
                 x: root.content-column-left - knowledge-scroll.x; y: 0px;
@@ -635,7 +628,7 @@ export component PracticeWindow inherits Window {
         practice-scroll := CardContentScroll {
             visible: !root.knowledge-only;
             // Keep painting room on both sides of the 24px content inset.
-            x: 12px; y: 24px + root.tag-space;
+            x: 12px; y: 24px + root.header-space;
             width: parent.width - 24px;
             height: parent.height - self.y - (root.pinned-confirmation ? 36px : root.practice-bottom-inset);
             natural-height: root.practice-content-height;
@@ -643,7 +636,8 @@ export component PracticeWindow inherits Window {
                 x: root.content-column-left - practice-scroll.x;
                 // Keep the compact spacing and use extra height above and
                 // below the whole answer group when it fits.
-                y: max(0px, practice-scroll.visible-height - root.practice-content-height - 12px) * 0.46;
+                y: max(0px, practice-scroll.visible-height - root.practice-content-height - 12px)
+                    * (root.choice-feedback ? 0.35 : 0.46);
                 width: root.content-column-width;
                 height: root.practice-content-height;
                 spacing: 0px;
@@ -654,7 +648,8 @@ export component PracticeWindow inherits Window {
                     formula-width: root.prompt-formula-width;
                     formula-height: root.prompt-formula-height;
                     texts: root.prompt-texts;
-                    font-size: 24px;
+                    font-size: root.judgment-feedback ? 20px : 24px;
+                    ink: root.judgment-feedback && root.correct-option == 1 ? Theme.muted : Theme.ink;
                     min-height: root.has-prompt ? 48px : 0px;
                     max-height: root.has-prompt ? max(48px, self.preferred-height) : 0px;
                     vertical-stretch: root.has-prompt ? 1 : 0;
@@ -667,7 +662,7 @@ export component PracticeWindow inherits Window {
                     vertical-stretch: 0;
                     activated => { root.preview-question-image(); }
                 }
-                Rectangle { height: 20px; background: transparent; }
+                Rectangle { height: root.answer-gap; background: transparent; }
                 Rectangle {
                     height: root.answer-row-height;
                     background: transparent;
@@ -712,14 +707,6 @@ export component PracticeWindow inherits Window {
                             ink: Theme.correct-ink;
                         }
                         if root.feedback == 1 : AnswerRipple { progress: root.answer-reveal; }
-                        standard-label := FormulaLabel {
-                            visible: root.corrected-input;
-                            y: 6px + root.correction-offset; width: parent.width; height: parent.height - 12px;
-                            opacity: Theme.tint-duration > 0ms ? 0.76 + 0.24 * root.answer-reveal : 1;
-                            fallback: root.standard-answer; formula: root.answer-formula;
-                            formula-width: root.answer-formula-width; formula-height: root.answer-formula-height;
-                            texts: root.answer-texts; font-size: 22px;
-                        }
                         formula-toggle := ToolButton {
                             visible: root.feedback == 0 && MathInputState.open;
                             x: parent.width - 38px; y: (parent.height - 32px) / 2;
@@ -732,21 +719,36 @@ export component PracticeWindow inherits Window {
                             }
                         }
                     }
+                    if root.answer-caption-height > 0px : Text {
+                        y: 0px; width: parent.width; height: root.answer-caption-height;
+                        text: @tr("正确答案"); font-size: 12px; color: Theme.muted;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    standard-label := FormulaLabel {
+                        visible: root.corrected-input || root.choice-feedback;
+                        y: root.answer-caption-height + 6px + root.correction-offset;
+                        width: parent.width; height: parent.height - root.answer-caption-height - 12px;
+                        opacity: Theme.tint-duration > 0ms ? 0.76 + 0.24 * root.answer-reveal : 1;
+                        fallback: root.judgment-feedback ? root.conclusion : root.standard-answer;
+                        formula: root.answer-formula;
+                        formula-width: root.answer-formula-width; formula-height: root.answer-formula-height;
+                        texts: root.answer-texts;
+                        font-size: root.choice-feedback ? 24px : 22px;
+                        font-weight: root.choice-feedback ? 600 : 400;
+                    }
+                    if root.choice-feedback && root.feedback == 1 : AnswerRipple {
+                        y: root.answer-caption-height; height: parent.height - root.answer-caption-height;
+                        progress: root.answer-reveal;
+                    }
                     Rectangle {
-                        visible: root.answer-mode != 0;
                         width: parent.width; height: parent.height;
-                        for option[index] in root.options : AnswerTile {
+                        for option[index] in root.active-options : AnswerTile {
                             x: root.option-left(index);
                             y: root.option-top(index);
                             width: root.option-width; height: root.option-height(index);
                             option: option;
                             symbol-only: root.answer-mode == 2;
                             symbol: index == 0 ? @image-url("../assets/check_mark.svg") : @image-url("../assets/cross_mark.svg");
-                            enabled: root.feedback == 0;
-                            feedback: root.selected-option == index ? root.feedback
-                                : root.feedback == 2 && root.correct-option == index ? 1 : 0;
-                            confirmation: root.feedback == 1 && root.selected-option == index ? root.answer-reveal : 1;
-                            correction-offset: root.correct-option == index ? root.correction-offset : 0px;
                             focus-changed(focused) => {
                                 if focused { root.focused-option = index; }
                                 else if root.focused-option == index { root.focused-option = -1; }
@@ -792,7 +794,7 @@ export component PracticeWindow inherits Window {
                             : root.awaiting-interaction ? @tr("点击题板后作答")
                             : root.answer-mode == 0 ? @tr("Enter 核对")
                             : root.answer-mode == 1 ? @tr("按 1–3 选择")
-                            : @tr("1 正确 · 2 不正确");
+                            : @tr("1 对 · 2 错");
                         color: root.feedback == 1 ? Theme.correct-ink : Theme.muted; font-size: 12px;
                         horizontal-alignment: center; vertical-alignment: center;
                     }

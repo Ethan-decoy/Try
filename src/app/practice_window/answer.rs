@@ -374,6 +374,13 @@ impl PracticeSession {
             return false;
         }
         self.phase = PracticePhase::Feedback { correct };
+        // Replacing a stack of choices with one answer must not move the
+        // window. Keep its current height for this question only.
+        if choice.is_some() && self.window.get_card_height() == 0.0 {
+            let window = self.window.window();
+            self.window
+                .set_card_height(window.size().to_logical(window.scale_factor()).height);
+        }
         self.window
             .set_selected_option(choice.map_or(-1, |index| index as i32));
         self.window.set_correct_option(
@@ -382,7 +389,7 @@ impl PracticeSession {
                 .map_or(-1, |index| index as i32),
         );
         self.window.set_feedback(if correct { 1 } else { 2 });
-        // A disabled option must not keep the focus needed by Enter/Esc.
+        // The option buttons have left the focus chain.
         self.window.invoke_focus_answer();
         true
     }
@@ -824,79 +831,91 @@ mod tests {
     }
 
     #[test]
-    fn a_correct_stacked_choice_keeps_the_card_height_and_answer_position() {
+    fn a_stacked_choice_keeps_the_window_height_and_replaces_the_buttons() {
         let adapter = software_window();
         let window = PracticeWindow::new().unwrap();
         let mut scene = session(&window);
         let card = serde_json::from_str(
-            r#"{"prompt":"Density?","answer":"mass divided by volume","distractors":[{"text":"length divided by time"},{"text":"force divided by area"}]}"#,
+            r#"{"prompt":"Density?","answer":"mass divided by volume","aliases":["mass / volume"],
+                "distractors":[{"text":"mass / volume"},{"text":"force divided by area"}]}"#,
         )
         .unwrap();
         scene.prepared =
             PreparedQuestion::new(&card, AnswerMode::MultipleChoice, &mut rand::rng()).unwrap();
-        window.set_answer_mode(scene.prepared.mode.index());
-        formula_presentation::apply_practice(&window, &scene.prepared, 1.0);
+        apply_question(&window, &scene.prepared);
         window.show().unwrap();
-        adapter.set_size(MIN_CARD_SIZE);
+        let size = PhysicalSize::new(MIN_CARD_SIZE.width, 340);
+        adapter.set_size(size);
         paint(&adapter);
         assert!(window.get_stacked_options());
-        let content_height = window.get_content_height();
-        let answer_bottom = window.get_answer_footer_top();
+        let stack_height = window.get_answer_row_height();
 
-        let selected = scene.prepared.correct_index().unwrap();
-        assert!(scene.finish_answer_feedback(true, Some(selected)));
+        // Existing packs can have an equivalent answer among the distractors.
+        let selected = scene
+            .prepared
+            .options
+            .iter()
+            .position(|option| option.text == "mass / volume")
+            .unwrap();
+        let grade = scene.prepared.accepts_choice(selected).unwrap();
+        assert!(scene.finish_answer_feedback(grade, Some(selected)));
         paint(&adapter);
-        assert_eq!(window.get_content_height(), content_height);
-        assert_eq!(window.get_answer_footer_top(), answer_bottom);
+        assert_eq!(window.get_feedback(), 1);
+        assert_eq!(
+            window.get_standard_answer().as_str(),
+            "mass divided by volume"
+        );
+        assert_eq!(window.get_card_height(), size.height as f32);
+        assert!(!window.get_stacked_options());
+        assert!(window.get_answer_row_height() < stack_height);
+        assert!(window.get_answer_area_height() >= window.get_answer_natural_height());
+        assert_eq!(window.get_content_scroll_y(), 0.0);
         window.hide().unwrap();
     }
 
     #[test]
-    fn a_missed_choice_reveals_the_prepared_option_in_its_original_position() {
+    fn a_missed_choice_preserves_the_attempt_for_problem_reports_only() {
         let adapter = software_window();
         let window = PracticeWindow::new().unwrap();
         let mut scene = session(&window);
-        let card = serde_json::from_str(
-            r#"{"prompt":"hesitate","answer":"pause","distractors":[{"text":"hurry"},{"text":"agree"}]}"#,
+        scene.question.card = serde_json::from_str(
+            r#"{"prompt":"(sin x)′ = ?", "answer":"cos(x)", "answer_latex":"\\cos(x)",
+                "distractors":[{"text":"sin(x)"},{"text":"−cos(x)"}]}"#,
         )
         .unwrap();
-        scene.prepared =
-            PreparedQuestion::new(&card, AnswerMode::MultipleChoice, &mut rand::rng()).unwrap();
-        window.set_answer_mode(scene.prepared.mode.index());
-        formula_presentation::apply_practice(&window, &scene.prepared, 1.0);
+        scene.prepared = PreparedQuestion::new(
+            &scene.question.card,
+            AnswerMode::MultipleChoice,
+            &mut rand::rng(),
+        )
+        .unwrap();
+        apply_question(&window, &scene.prepared);
         window
             .global::<crate::Theme>()
             .set_motion(crate::MotionPreference::Reduced);
         window.show().unwrap();
         adapter.set_size(MIN_CARD_SIZE);
         paint(&adapter);
-        let correct = scene
-            .prepared
-            .options
-            .iter()
-            .position(|option| option.text == "pause")
-            .unwrap();
+        let correct = scene.prepared.correct_index().unwrap();
         let chosen = (correct + 1) % 3;
         assert!(scene.finish_answer_feedback(false, Some(chosen)));
         assert_eq!(window.get_selected_option(), chosen as i32);
         assert_eq!(window.get_correct_option(), correct as i32);
-        let pixels = paint(&adapter);
-        let width = (window.get_answer_footer_width() - 16.0) / 3.0;
-        let y = (window.get_answer_footer_top() - window.get_answer_row_height() + 6.0) as usize;
-        let tile_fill = |index| {
-            let x = (window.get_answer_footer_left() + (width + 8.0) * index as f32 + width / 2.0)
-                as usize;
-            let pixel = pixels.as_slice()[y * pixels.width() as usize + x];
-            slint::Color::from_rgb_u8(pixel.r, pixel.g, pixel.b)
-        };
-        assert_eq!(
-            tile_fill(correct),
-            window.global::<crate::Theme>().get_correct_soft()
-        );
-        assert_eq!(
-            tile_fill(chosen),
-            window.global::<crate::Theme>().get_wrong_soft()
-        );
+        paint(&adapter);
+        assert_eq!(window.get_standard_answer().as_str(), "cos(x)");
+        assert!(window.get_answer_formula_width() > 0.0);
+        let height = window.get_answer_area_height();
+        assert!(height >= window.get_answer_formula_height());
+        formula_presentation::apply_practice(&window, &scene.prepared, 2.0);
+        paint(&adapter);
+        assert_eq!(window.get_answer_area_height(), height);
+        let report = problem_context(&scene, None);
+        assert_eq!(report.selected_option, Some(chosen));
+        assert_eq!(report.options, scene.prepared.options);
+        assert_eq!(report.outcome, Outcome::Incorrect);
+        assert!(!scene.finish_answer_feedback(true, Some(correct)));
+        assert_eq!(window.get_feedback(), 2);
+        window.hide().unwrap();
     }
 
     #[test]

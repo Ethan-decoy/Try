@@ -9,7 +9,6 @@ export global Theme {
     out property <bool> spatial-motion: self.motion == MotionPreference.full;
     out property <duration> tint-duration: self.motion == MotionPreference.reduced ? 0ms : 140ms;
     out property <duration> switch-duration: self.motion == MotionPreference.full ? 120ms : 0ms;
-    out property <color> chrome: self.dark ? #25262a : #f5f5f6;
     out property <color> selected: self.dark ? #3b4657 : #dde5ef;
     out property <color> soft-border: self.dark ? #32343a : #ececef;
     out property <color> canvas: self.dark ? #202124 : #ffffff;
@@ -46,9 +45,7 @@ export global Theme {
     out property <color> on-caution: #261a00;
     out property <color> scrim: #00000066;
     out property <color> correct: self.dark ? #22372e : #ebf6ef;
-    out property <color> correct-soft: self.dark ? #294b38 : #d5ecdd;
     out property <color> correct-ink: self.dark ? #78dfa1 : #1c7444;
     out property <color> wrong: self.dark ? #39292e : #fcf0f1;
-    out property <color> wrong-soft: self.dark ? #4c333a : #f7dce0;
     out property <color> wrong-ink: self.dark ? #ff929d : #b52b3d;
 }

@@ -1096,8 +1096,19 @@ fn a_picture_only_cue_leaves_room_for_the_answer_at_minimum_size() {
     card.on_preview_question_image(move || previews.set(previews.get() + 1));
     card.show().unwrap();
     adapter.set_size(PhysicalSize::new(320, 288));
-    for (name, knowledge) in [("picture_answer", false), ("picture_knowledge", true)] {
+    for (name, knowledge, choice) in [
+        ("picture_answer", false, false),
+        ("picture_knowledge", true, false),
+        ("picture_choice_correction", false, true),
+    ] {
         card.set_knowledge_only(knowledge);
+        if choice {
+            card.set_show_pack_tags(false);
+            card.set_answer_mode(1);
+            card.set_options(text_options(["Red", "Blue", "Green"]));
+            paint(&adapter);
+            card.set_feedback(2);
+        }
         let frame = paint(&adapter);
         save_preview(name, &frame);
         assert!(card.get_content_height() <= card.get_visible_content_height() + 0.5);
@@ -1114,7 +1125,7 @@ fn a_picture_only_cue_leaves_room_for_the_answer_at_minimum_size() {
         assert!(height >= 96 && height.abs_diff(width * 2) <= 2);
         click(&card, &adapter, 160.0, 100.0);
     }
-    assert_eq!(opened.get(), 2);
+    assert_eq!(opened.get(), 3);
     card.hide().unwrap();
 }
 
@@ -1948,6 +1959,144 @@ fn narrowing_the_card_keeps_the_visible_correction_but_respects_reading_the_cue(
     card.hide().unwrap();
 }
 
+fn has_accessible_label(card: &PracticeWindow, label: &str) -> bool {
+    ItemRc::new_root(WindowInner::from_pub(card.window()).component())
+        .visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|text| text.as_str() == label)
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })
+        .is_some()
+}
+
+fn text_options<const N: usize>(labels: [&str; N]) -> ModelRc<AnswerOption> {
+    ModelRc::new(VecModel::from(
+        labels
+            .map(|label| AnswerOption {
+                label: label.into(),
+                ..Default::default()
+            })
+            .to_vec(),
+    ))
+}
+
+#[test]
+fn choice_feedback_shows_the_answer_independently_of_either_wrong_choice() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    slint::select_bundled_translation("").unwrap();
+    card.global::<WindowFrame>().set_enabled(true);
+    card.set_dark_theme(false);
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    card.set_answer_mode(1);
+    card.set_pack_tag("英语词汇".into());
+    card.set_prompt("hesitate".into());
+    card.set_standard_answer("犹豫".into());
+    card.set_options(text_options(["催促", "犹豫", "同意"]));
+    card.set_correct_option(1);
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    save_preview("practice_choice", &paint(&adapter));
+    assert!(has_accessible_label(&card, "催促"));
+    let weak = card.as_weak();
+    card.on_choose_answer(move |index| {
+        let card = weak.unwrap();
+        card.set_selected_option(index);
+        card.set_feedback(if index == card.get_correct_option() {
+            1
+        } else {
+            2
+        });
+        card.invoke_focus_answer();
+    });
+    let x = card.invoke_option_center_x(0);
+    let y = card.invoke_option_center_y(0);
+    click(&card, &adapter, x, y);
+    assert_eq!(card.get_selected_option(), 0);
+    let first = paint(&adapter);
+    save_preview("practice_choice_correction", &first);
+    card.set_feedback(0);
+    paint(&adapter);
+    click(&card, &adapter, card.invoke_option_center_x(2), y);
+    assert_eq!(card.get_selected_option(), 2);
+    let second = paint(&adapter);
+    assert!(
+        first.as_bytes() == second.as_bytes(),
+        "the missed choice is visible"
+    );
+    assert!(!has_accessible_label(&card, "催促"));
+    assert!(!has_accessible_label(&card, "同意"));
+    assert!(has_accessible_label(&card, "答错了 · 正确答案 · 犹豫"));
+    click(&card, &adapter, x, y);
+    assert_eq!(card.get_selected_option(), 2);
+    card.set_options(ModelRc::default());
+    assert!(
+        second.as_bytes() == paint(&adapter).as_bytes(),
+        "the distractors are visible"
+    );
+    card.set_standard_answer("另一个答案".into());
+    assert!(
+        second.as_bytes() != paint(&adapter).as_bytes(),
+        "the answer is missing"
+    );
+    card.hide().unwrap();
+}
+
+#[test]
+fn judgment_feedback_separates_the_grade_from_the_truth_of_the_statement() {
+    let adapter = software_window();
+    let card = PracticeWindow::new().unwrap();
+    card.global::<Theme>().set_motion(MotionPreference::Reduced);
+    card.global::<WindowFrame>().set_enabled(true);
+    card.set_answer_mode(2);
+    card.set_tag_on_right(true);
+    card.set_pack_tag("英语词汇".into());
+    card.set_options(text_options(["True", "False"]));
+    card.show().unwrap();
+    adapter.set_size(PhysicalSize::new(320, 288));
+    for (truth, prompt, symbol, conclusion) in [
+        (0, "precise → 精确", "✓", "原句正确"),
+        (1, "precise → 模糊", "✕", "原句有误"),
+    ] {
+        for (grade, result) in [(1, "答对了"), (2, "答错了")] {
+            slint::select_bundled_translation("").unwrap();
+            card.set_feedback(0);
+            card.set_prompt(prompt.into());
+            card.set_standard_answer(symbol.into());
+            card.set_correct_option(truth);
+            card.set_selected_option(if grade == 1 { truth } else { 1 - truth });
+            paint(&adapter);
+            card.set_feedback(grade);
+            let frame = paint(&adapter);
+            assert!(has_accessible_label(
+                &card,
+                &format!("{result} · {conclusion}")
+            ));
+            assert!(!has_accessible_label(&card, "True"));
+            assert!(!has_accessible_label(&card, "False"));
+            assert!(card.get_answer_area_height() >= card.get_answer_natural_height());
+            assert_eq!(card.get_content_scroll_y(), 0.0);
+            let name = if truth == 0 { "true" } else { "false" };
+            let outcome = if grade == 1 { "correct" } else { "missed" };
+            save_preview(&format!("practice_{name}_{outcome}"), &frame);
+        }
+    }
+    slint::select_bundled_translation("en").unwrap();
+    card.set_show_practice_hints(false);
+    card.set_show_pack_tags(false);
+    card.set_prompt("Two is an odd number.".into());
+    save_preview("practice_false_english", &paint(&adapter));
+    assert!(has_accessible_label(
+        &card,
+        "Incorrect · The statement is false"
+    ));
+    card.hide().unwrap();
+}
+
 #[test]
 fn a_correction_reveals_the_answer_once_without_trapping_the_scroll_position() {
     let adapter = software_window();
@@ -1994,10 +2143,10 @@ fn a_correction_reveals_the_answer_once_without_trapping_the_scroll_position() {
     key(&card, &adapter, Key::End);
     assert!(card.get_answer_footer_top() + 20.0 <= bottom());
 
-    // A long distractor must not leave the short correct option in the
-    // middle of an oversized blank tile outside the visible area.
+    // A tall distractor must disappear completely after submission.
     card.set_feedback(0);
     card.set_answer_mode(1);
+    card.set_standard_answer("pause".into());
     card.set_options(ModelRc::new(VecModel::from(vec![
         AnswerOption {
             label: "hurry".into(),
@@ -2031,8 +2180,11 @@ fn a_correction_reveals_the_answer_once_without_trapping_the_scroll_position() {
     assert_eq!(chosen.get(), 2);
     card.invoke_focus_new_question_type();
     let preview = correct();
-    assert!(card.get_answer_footer_top() <= bottom() + 0.5);
-    assert!(card.get_answer_footer_top() - 48.0 >= 24.0);
+    assert!(card.get_answer_row_height() < card.get_visible_content_height());
+    assert!(card.get_answer_footer_top() <= 50.5 + card.get_visible_content_height());
+    assert!(top() >= 50.0);
+    key(&card, &adapter, Key::Home);
+    assert_eq!(card.get_content_scroll_y(), 0.0);
     save_preview("practice_stacked_feedback", &preview);
     card.hide().unwrap();
 }

@@ -66,7 +66,7 @@ Try 会在侧栏包名前显示标签，练习卡片也显示同一个标签；�
 
 `true_false` 必填 `statement`、`is_true`、`correction`。陈述必须是可以判断真假的完整句子或等式，不带待填问号；`is_true` 是布尔值 `true` 或 `false`，不是字符串。数学陈述可以加 `statement_latex`。
 
-当前格式仍要求兼容字段 `correction`。新生成的文件统一写正确符号：`is_true: true` 时写 `"✓"`，`is_true: false` 时写 `"✕"`。省略 `correction_latex`，不额外编写修正陈述、解释或推导。Try 根据 `is_true` 判断并显示反馈符号，不用 `correction` 决定对错。
+当前格式仍要求兼容字段 `correction`。`is_true: true` 时写 `"✓"`，`is_true: false` 时写 `"✕"`。省略 `correction_latex`，不额外编写修正陈述、解释或推导。Try 根据 `is_true` 判题并显示原句是否正确。
 
 如果同一知识点还提供填空或选择内容，保留原来的 `prompt`、`answer`；判断陈述只放在 `true_false`。例如标准知识是 `|x| < 1 时，(arcsin x)′ = 1/√(1-x²)`，可以额外提供为假的判断陈述 `|x| < 1 时，(arcsin x)′ = 1/(1+x²)`，但不能把错误陈述替换成主知识点。
 

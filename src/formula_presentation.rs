@@ -4,7 +4,7 @@
 use crate::{AnswerOption, NativeText, PracticeWindow};
 use slint::{ModelRc, SharedString, VecModel};
 use r#try::formula::{self, RenderedFormula};
-use r#try::knowledge::AnswerContent;
+use r#try::knowledge::{AnswerContent, AnswerMode};
 use r#try::practice::PreparedQuestion;
 
 pub(crate) fn option(label: SharedString, rendered: RenderedFormula) -> AnswerOption {
@@ -53,7 +53,13 @@ pub(crate) fn apply_practice(window: &PracticeWindow, prepared: &PreparedQuestio
     window.set_prompt_formula_width(prompt.formula_width);
     window.set_prompt_formula_height(prompt.formula_height);
     window.set_prompt_texts(prompt.texts);
-    let answer = content(&prepared.answer, 15, scale);
+    // Match the full-width answer to the prompt. The tiles stay compact.
+    let answer_size = if prepared.mode == AnswerMode::MultipleChoice {
+        18
+    } else {
+        15
+    };
+    let answer = content(&prepared.answer, answer_size, scale);
     window.set_answer_formula(answer.formula);
     window.set_answer_formula_width(answer.formula_width);
     window.set_answer_formula_height(answer.formula_height);
