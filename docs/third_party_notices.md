@@ -32,3 +32,5 @@ Slint 许可原文见 [Royalty-free 2.0](../third_party_licenses/slint_royalty_f
 版本检查使用 `semver 1.0.28`（MIT OR Apache-2.0）与 `webbrowser 1.2.4`（MIT OR Apache-2.0）。Windows 复用 `windows-sys` 调用系统 WinHTTP；macOS、Linux 使用 `ureq 3.4.2` 与 `native-tls 0.2.18`（均 MIT OR Apache-2.0），启用实际默认 Native TLS 连接器并使用系统信任证书。macOS 连接系统 Security 框架，Linux 使用 OpenSSL；AppImage 收入所需共享库，并在包内保存额外版权与来源清单。对应 Rust 依赖及传递依赖由内嵌声明收集许可原文。
 
 AppImage 的非 Rust 共享库声明位于包内 `usr/share/doc/try/bundled_libraries/`，运行时及静态库声明位于 `usr/share/doc/try/appimage_runtime/`，补充程序的命令行声明。固定提交的运行时源码、上游构建脚本、libfuse 3.15.0 源码及补丁和 squashfuse 0.5.2 源码另以校验过的附件提供；应用仍以单个 AppImage 下载。分发产物和对应验证结果见 [发布清单](release_checklist.md)。
+
+Linux 打包使用仓库保存的 [musl 1.2.5 版权声明](../third_party_licenses/musl_copyright.txt)。构建时校验原文的 SHA-256，运行时清单保留上游来源和摘要。

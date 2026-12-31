@@ -34,12 +34,21 @@ def main():
     inventory = []
     for name, url, digest in SOURCES:
         source = source_dir / name
-        if not source.exists():
+        cached = source.is_file()
+        if cached:
+            payload = source.read_bytes()
+        elif name == "musl_copyright.txt":
+            # The upstream cgit endpoint can require authentication. Keep the
+            # original URL in the inventory and verify our copy like any download.
+            payload = (root.parent / "third_party_licenses" / name).read_bytes()
+        else:
             request = urllib.request.Request(url, headers={"User-Agent": "try-runtime-notices"})
             with urllib.request.urlopen(request, timeout=30) as response:
-                source.write_bytes(response.read())
-        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                payload = response.read()
+        if hashlib.sha256(payload).hexdigest() != digest:
             raise RuntimeError(f"Runtime source checksum mismatch: {name}")
+        if not cached:
+            source.write_bytes(payload)
         documents = []
         if name.endswith((".tar.gz", ".tar.xz")):
             with tarfile.open(source) as archive:
